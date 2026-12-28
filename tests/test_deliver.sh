@@ -538,6 +538,7 @@ echo "[PASS] rsync-delete-preserves-leading-space"
 # --- 7. Branch safety: checked-out branch wins over GITHUB_REF_NAME; mismatch/detached/merge rejected ---
 CASE_BR="$(setup_repo branch)"
 git -C "${CASE_BR}/work" checkout -q -b feature/real
+git -C "${CASE_BR}/work" push -q -u origin feature/real
 cp -r "${CASE_BR}/work/inbox/gdrive/." "${CASE_BR}/stage/"
 printf 'feat\n' > "${CASE_BR}/stage/feat.md"
 OUT_BR="${CASE_BR}/out_br.txt"

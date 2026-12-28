@@ -144,6 +144,7 @@ class GuardrailsTestSuite(unittest.TestCase):
         paths = (
             ".vscode/tasks.json",
             "nested/.devcontainer/devcontainer.json",
+            ".idea/workspace.xml",
             ".husky/pre-commit",
             "pkg/.githooks/post-merge",
             ".gitmodules",
@@ -173,12 +174,19 @@ class GuardrailsTestSuite(unittest.TestCase):
             ".cline/config.json",
             ".roo/mode.json",
             ".codex/config.toml",
+            ".continue/config.json",
+            ".junie/guidelines.md",
+            ".kiro/settings.json",
+            ".amazonq/rules/a.md",
             "CLAUDE.md",
+            "CLAUDE.local.md",
             "sub/AGENTS.md",
+            "sub/AGENTS.override.md",
             "GEMINI.md",
             ".cursorrules",
             ".windsurfrules",
             ".clinerules",
+            ".roorules",
             ".aider.conf.yml",
         )
         for ap in agent_paths:
@@ -567,6 +575,46 @@ class GuardrailsTestSuite(unittest.TestCase):
         with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:GITHUB_TOKEN"):
             self._run_case(setup_single_nul)
 
+    def test_not_implemented_zip_compression_mapped_to_guardrail_error(self):
+        # Case 1: compress_type == 99 (WinZip AES-256) -> ENCRYPTED_ZIP
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            target_dir = td_path / "repo"
+            raw_dir.mkdir()
+            target_dir.mkdir()
+            with zipfile.ZipFile(raw_dir / "aes.zip", "w") as zf:
+                zf.writestr("aes.md", "hidden")
+            real_infolist = zipfile.ZipFile.infolist
+
+            def fake_aes_infolist(self):
+                infos = real_infolist(self)
+                for i in infos:
+                    i.compress_type = 99
+                return infos
+
+            with mock.patch.object(zipfile.ZipFile, "infolist", fake_aes_infolist):
+                with mock.patch.object(zipfile.ZipFile, "open", side_effect=NotImplementedError("compression type 99 (AES)")):
+                    with self.assertRaisesRegex(guardrails.GuardrailError, "encrypted") as ctx:
+                        guardrails.run_guardrails(raw_dir, stage_dir, target_dir)
+                    self.assertEqual(ctx.exception.error_code, "ENCRYPTED_ZIP")
+
+        # Case 2: unsupported non-encrypted compression (e.g. Deflate64) -> CORRUPT_ZIP
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            target_dir = td_path / "repo"
+            raw_dir.mkdir()
+            target_dir.mkdir()
+            with zipfile.ZipFile(raw_dir / "d64.zip", "w") as zf:
+                zf.writestr("d64.md", "data")
+            with mock.patch.object(zipfile.ZipFile, "open", side_effect=NotImplementedError("compression type 9 (deflate64)")):
+                with self.assertRaisesRegex(guardrails.GuardrailError, "unsupported/corrupt zip compression") as ctx2:
+                    guardrails.run_guardrails(raw_dir, stage_dir, target_dir)
+                self.assertEqual(ctx2.exception.error_code, "CORRUPT_ZIP")
+
     def test_mz_plaintext_scanned_while_valid_pe_skipped(self):
         def setup_mz_text(raw: pathlib.Path, target: pathlib.Path):
             (raw / "mz_notes.txt").write_text("MZ\nGITHUB_TOKEN=" + FAKE_GH + "\n", encoding="utf-8")
@@ -574,6 +622,22 @@ class GuardrailsTestSuite(unittest.TestCase):
         with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:GITHUB_TOKEN"):
             self._run_case(setup_mz_text)
 
+        # Spoofed MZ + PE\x00\x00 header with pure plaintext secret after PE signature MUST be scanned.
+        fake_pe = bytearray(0x44)
+        fake_pe[0:2] = b"MZ"
+        fake_pe[0x3C:0x40] = (0x40).to_bytes(4, "little")
+        fake_pe[0x40:0x44] = b"PE\x00\x00"
+        fake_pe_bytes = bytes(fake_pe) + ("GITHUB_TOKEN=" + FAKE_GH + "\n").encode("utf-8")
+        self.assertFalse(guardrails.is_pe_executable(fake_pe_bytes))
+        self.assertEqual(guardrails.detect_text_encoding(fake_pe_bytes), "utf-8")
+
+        def setup_fake_pe(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "spoof.bin").write_bytes(fake_pe_bytes)
+
+        with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:GITHUB_TOKEN"):
+            self._run_case(setup_fake_pe)
+
+        # Genuine minimal MZ + PE\x00\x00 header with binary payload after it MUST be skipped.
         pe_header = bytearray(128)
         pe_header[0:2] = b"MZ"
         pe_header[0x3C:0x40] = (0x40).to_bytes(4, "little")
@@ -582,6 +646,10 @@ class GuardrailsTestSuite(unittest.TestCase):
         self.assertIsNone(guardrails.detect_text_encoding(bytes(pe_header)))
         self.assertFalse(guardrails.is_pe_executable(b"MZ plain text header"))
         self.assertEqual(guardrails.detect_text_encoding(b"MZ plain text header"), "utf-8")
+
+        # Real binary with many 32-bit zero high bytes must be skipped BEFORE BOM-less UTF-32 heuristics.
+        bin_with_u32_zeros = b"\x00\x00\x00\x18ftypmp42" + (b"a\x00\x00\x00" * 20)
+        self.assertIsNone(guardrails.detect_text_encoding(bin_with_u32_zeros))
 
     def test_id3_plaintext_scanned_while_valid_id3v2_skipped(self):
         def setup_id3_text(raw: pathlib.Path, target: pathlib.Path):

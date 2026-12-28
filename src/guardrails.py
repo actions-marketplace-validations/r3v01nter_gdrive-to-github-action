@@ -37,6 +37,7 @@ PERMANENT_PROTECTED_NAMES = frozenset({
     ".github",
     ".vscode",
     ".devcontainer",
+    ".idea",
     ".husky",
     ".githooks",
     ".gitmodules",
@@ -56,17 +57,24 @@ AGENT_CONFIG_DIRS = frozenset({
     ".cline",
     ".roo",
     ".codex",
+    ".continue",
+    ".junie",
+    ".kiro",
+    ".amazonq",
 })
 
 AGENT_CONFIG_FILES = frozenset({
     ".mcp.json",
     "mcp.json",
     "claude.md",
+    "claude.local.md",
     "agents.md",
+    "agents.override.md",
     "gemini.md",
     ".cursorrules",
     ".windsurfrules",
     ".clinerules",
+    ".roorules",
     ".aider.conf.yml",
 })
 
@@ -277,11 +285,16 @@ def _has_real_binary_evidence(head: bytes) -> bool:
 
 
 def is_pe_executable(head: bytes) -> bool:
-    """Return True only when bytes start with MZ and contain a valid PE header."""
+    """Return True only when bytes start with MZ, have a valid PE signature, and binary payload after it."""
     if len(head) < 64 or head[:2] != b"MZ":
         return False
     e_lfanew = int.from_bytes(head[0x3C:0x40], "little")
-    return 64 <= e_lfanew and e_lfanew + 4 <= len(head) and head[e_lfanew : e_lfanew + 4] == b"PE\x00\x00"
+    return (
+        64 <= e_lfanew
+        and e_lfanew + 4 < len(head)
+        and head[e_lfanew : e_lfanew + 4] == b"PE\x00\x00"
+        and _has_real_binary_evidence(head[e_lfanew + 4 :])
+    )
 
 
 def is_id3v2_audio(head: bytes) -> bool:
@@ -360,6 +373,11 @@ def detect_text_encoding(head: bytes) -> Optional[str]:
     if head.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
 
+    # Check genuine binary signatures before BOM-less UTF-32/UTF-16 heuristics so
+    # binary formats with many high zero bytes are never misclassified as wide text.
+    if is_known_binary_header(head):
+        return None
+
     if len(head) >= 8:
         aligned = head[: (len(head) // 4) * 4]
         n_chars = len(aligned) // 4
@@ -387,15 +405,17 @@ def detect_text_encoding(head: bytes) -> Optional[str]:
         if even_zero > half * 0.6 and odd_zero < half * 0.1:
             return "utf-16-be"
 
-    # Skip only genuine binary headers or >10% NUL ratio (excluding spoofed 10-byte
-    # gzip/ID3v2 headers and 4-byte JPEG markers so header NULs cannot hide short text secrets).
-    if is_known_binary_header(head):
-        return None
+    # Skip only >10% NUL ratio after excluding spoofed header bytes (gzip/ID3v2/JPEG/PE)
+    # so header NUL padding cannot hide short plaintext secrets.
     sample = head
     if head.startswith((b"\x1f\x8b", b"ID3")) and len(head) > 10:
         sample = head[10:]
     elif head.startswith(b"\xff\xd8\xff") and len(head) > 4:
         sample = head[4:]
+    elif head[:2] == b"MZ" and len(head) >= 64:
+        e_lfanew = int.from_bytes(head[0x3C:0x40], "little")
+        if 64 <= e_lfanew and e_lfanew + 4 < len(head) and head[e_lfanew : e_lfanew + 4] == b"PE\x00\x00":
+            sample = head[e_lfanew + 4 :]
     if sample and (sample.count(0) / len(sample)) > 0.10:
         return None
     return "utf-8"
@@ -683,6 +703,18 @@ def safe_extract_zip(
                     if target.exists():
                         target.unlink()
                     raise
+                except NotImplementedError as exc:
+                    if target.exists():
+                        target.unlink()
+                    if (info.flag_bits & 0x1) or info.compress_type == 99:
+                        raise GuardrailError(
+                            f"Blocked encrypted/password-protected zip archive: {zip_disp} -> {member_disp}",
+                            error_code="ENCRYPTED_ZIP",
+                        ) from exc
+                    raise GuardrailError(
+                        f"Blocked unsupported/corrupt zip compression method: {zip_disp} -> {member_disp}",
+                        error_code="CORRUPT_ZIP",
+                    ) from exc
                 except RuntimeError as exc:
                     if target.exists():
                         target.unlink()

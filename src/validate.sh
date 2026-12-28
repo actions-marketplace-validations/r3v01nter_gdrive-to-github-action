@@ -194,8 +194,14 @@ else
     fail_with "INVALID_INPUT" "Invalid target_subdir containing '..': ${CLEAN_SUBDIR}"
   fi
   CLEAN_SUBDIR_LOWER="$(printf '%s' "${CLEAN_SUBDIR}" | tr '[:upper:]' '[:lower:]')"
-  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.husky|\.githooks|\.direnv)(/|$)'; then
+  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv)(/|$)'; then
     fail_with "PROTECTED_PATH_BLOCKED" "target_subdir cannot point into protected directory: ${CLEAN_SUBDIR}"
+  fi
+  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq)(/|$)'; then
+    if [ "${ALLOW_AGENT_CONFIG_FILES}" != "true" ]; then
+      fail_with "AGENT_CONFIG_BLOCKED" "target_subdir cannot point into AI agent config directory when allow_agent_config_files=false: ${CLEAN_SUBDIR}"
+    fi
+    echo "::warning::allow_agent_config_files=true — target_subdir points into AI agent config directory: ${CLEAN_SUBDIR}"
   fi
   IS_ROOT_TARGET="false"
   echo "[INFO] Target directory: ${CLEAN_SUBDIR}"

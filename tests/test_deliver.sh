@@ -463,7 +463,7 @@ OUT_PR_OPEN1="${CASE_PR}/out_pr_open1.txt"
 grep -q '^pr create ' "${GH_LOG}"
 grep -q "https://github.com/example/repo/pull/99" "${SUM_PR}"
 
-# 4b. Second run on main with IDENTICAL content skips push and avoids duplicate PR
+# 4b. Second run on main with IDENTICAL content skips push, emits pr_ready=true & pr_tree_unchanged=true
 git -C "${CASE_PR}/work" checkout -q main
 OUT_PR2="${CASE_PR}/out_pr2.txt"
 : > "${OUT_PR2}"
@@ -477,8 +477,45 @@ if [ "$(get_out "${OUT_PR2}" has_changes)" != "false" ]; then
   echo "::error::[FAIL] identical PR tree must emit has_changes=false"
   exit 1
 fi
+if [ "$(get_out "${OUT_PR2}" pr_ready)" != "true" ] || [ "$(get_out "${OUT_PR2}" pr_tree_unchanged)" != "true" ]; then
+  echo "::error::[FAIL] identical PR tree must emit pr_ready=true and pr_tree_unchanged=true"
+  exit 1
+fi
 if [ "$(get_out "${OUT_PR2}" delivered_branch)" != "sync/gdrive" ]; then
   echo "::error::[FAIL] identical PR tree should report matched PR branch"
+  exit 1
+fi
+
+# 4b-i. Identical tree + existing open PR -> NO gh pr create AND NO gh pr edit, still emits pr_url
+OUT_PR_OPEN2="${CASE_PR}/out_pr_open2.txt"
+: > "${OUT_PR_OPEN2}"
+(
+  cd "${CASE_PR}/work"
+  env PATH="${FAKE_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="${PR_BRANCH}" PR_BASE="main" PR_COMMIT="${PR_COMMIT1}" PR_TREE_UNCHANGED="true" \
+    CLEAN_SUBDIR="inbox/gdrive" GITHUB_RUN_ID=102 GITHUB_OUTPUT="${OUT_PR_OPEN2}" \
+    bash "${DELIVER_SH}" --open-pr
+)
+[ "$(get_out "${OUT_PR_OPEN2}" pr_url)" = "https://github.com/example/repo/pull/99" ]
+if [ "$(grep -c '^pr create ' "${GH_LOG}")" != "1" ] || [ "$(grep -c '^pr edit ' "${GH_LOG}")" != "0" ]; then
+  echo "::error::[FAIL] identical tree with open PR must skip create & edit, got: $(cat "${GH_LOG}")"
+  exit 1
+fi
+
+# 4b-ii. Identical tree + NO open PR (zombie branch recovery after 403/closed PR) -> calls gh pr create
+rm -f "${GH_STATE}"
+OUT_PR_RECOVER="${CASE_PR}/out_pr_recover.txt"
+: > "${OUT_PR_RECOVER}"
+(
+  cd "${CASE_PR}/work"
+  env PATH="${FAKE_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="${PR_BRANCH}" PR_BASE="main" PR_COMMIT="${PR_COMMIT1}" PR_TREE_UNCHANGED="true" \
+    CLEAN_SUBDIR="inbox/gdrive" GITHUB_RUN_ID=102 GITHUB_OUTPUT="${OUT_PR_RECOVER}" \
+    bash "${DELIVER_SH}" --open-pr
+)
+[ "$(get_out "${OUT_PR_RECOVER}" pr_url)" = "https://github.com/example/repo/pull/99" ]
+if [ "$(grep -c '^pr create ' "${GH_LOG}")" != "2" ]; then
+  echo "::error::[FAIL] zombie branch recovery must call gh pr create, got: $(cat "${GH_LOG}")"
   exit 1
 fi
 
@@ -494,6 +531,8 @@ OUT_PR3="${CASE_PR}/out_pr3.txt"
     GITHUB_OUTPUT="${OUT_PR3}" bash "${DELIVER_SH}"
 )
 [ "$(get_out "${OUT_PR3}" has_changes)" = "true" ]
+[ "$(get_out "${OUT_PR3}" pr_ready)" = "true" ]
+[ "$(get_out "${OUT_PR3}" pr_tree_unchanged)" = "false" ]
 PR_COMMIT3="$(get_out "${OUT_PR3}" commit_sha)"
 [ "${PR_COMMIT3}" != "${PR_COMMIT1}" ]
 if ! git --git-dir="${CASE_PR}/remote.git" show "${PR_BRANCH}:inbox/gdrive/pr_note.md" | grep -q 'v2 updated'; then
@@ -506,20 +545,20 @@ OUT_PR_OPEN3="${CASE_PR}/out_pr_open3.txt"
 (
   cd "${CASE_PR}/work"
   env PATH="${FAKE_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
-    PR_HEAD="${PR_BRANCH}" PR_BASE="main" PR_COMMIT="${PR_COMMIT3}" CLEAN_SUBDIR="inbox/gdrive" \
-    GITHUB_RUN_ID=103 GITHUB_OUTPUT="${OUT_PR_OPEN3}" \
+    PR_HEAD="${PR_BRANCH}" PR_BASE="main" PR_COMMIT="${PR_COMMIT3}" PR_TREE_UNCHANGED="false" \
+    CLEAN_SUBDIR="inbox/gdrive" GITHUB_RUN_ID=103 GITHUB_OUTPUT="${OUT_PR_OPEN3}" \
     bash "${DELIVER_SH}" --open-pr
 )
 [ "$(get_out "${OUT_PR_OPEN3}" pr_url)" = "https://github.com/example/repo/pull/99" ]
-if [ "$(grep -c '^pr create ' "${GH_LOG}")" != "1" ]; then
-  echo "::error::[FAIL] expected exactly 1 gh pr create call, got: $(cat "${GH_LOG}")"
+if [ "$(grep -c '^pr create ' "${GH_LOG}")" != "2" ]; then
+  echo "::error::[FAIL] expected exactly 2 gh pr create calls (initial + zombie recovery), got: $(cat "${GH_LOG}")"
   exit 1
 fi
 if [ "$(grep -c '^pr edit ' "${GH_LOG}")" != "1" ]; then
   echo "::error::[FAIL] expected exactly 1 gh pr edit call, got: $(cat "${GH_LOG}")"
   exit 1
 fi
-echo "[PASS] pr-mode-idempotent-branch-reuse-and-update"
+echo "[PASS] pr-mode-idempotent-branch-reuse-recovery-and-update"
 
 # --- 4d. --open-pr emits PR_PERMISSION_DENIED and actionable guidance on Actions denial ---
 cat > "${FAKE_BIN}/gh" <<'EOF'

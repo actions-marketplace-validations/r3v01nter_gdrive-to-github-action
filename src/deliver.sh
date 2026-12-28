@@ -142,15 +142,20 @@ open_pr() {
 
   existing_url="$(printf '%s' "${existing_url}" | tr -d '[:space:]')"
   if [ -n "${existing_url}" ]; then
-    err_file="$(mktemp)"
-    if ! gh pr edit "${existing_url}" --title "${pr_title}" --body "${pr_body}" >/dev/null 2>"${err_file}"; then
-      err_msg="$(cat "${err_file}")"
+    if [ "${PR_TREE_UNCHANGED:-false}" = "true" ]; then
+      pr_url="${existing_url}"
+      echo "[INFO] Existing open PR already matches remote tree: ${pr_url}"
+    else
+      err_file="$(mktemp)"
+      if ! gh pr edit "${existing_url}" --title "${pr_title}" --body "${pr_body}" >/dev/null 2>"${err_file}"; then
+        err_msg="$(cat "${err_file}")"
+        rm -f "${err_file}"
+        handle_gh_error "update existing Pull Request" "${err_msg}"
+      fi
       rm -f "${err_file}"
-      handle_gh_error "update existing Pull Request" "${err_msg}"
+      pr_url="${existing_url}"
+      echo "[INFO] Updated existing PR: ${pr_url}"
     fi
-    rm -f "${err_file}"
-    pr_url="${existing_url}"
-    echo "[INFO] Updated existing PR: ${pr_url}"
   else
     err_file="$(mktemp)"
     if ! pr_url="$(gh pr create --base "${pr_base}" --head "${PR_HEAD}" --title "${pr_title}" --body "${pr_body}" 2>"${err_file}")"; then
@@ -430,6 +435,8 @@ if git diff --cached --quiet; then
   echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
   echo "No changes detected after syncing from Google Drive. Skipping commit and push."
   emit_output "has_changes" "false"
+  emit_output "pr_ready" "false"
+  emit_output "pr_tree_unchanged" "false"
 else
   TRIMMED_MSG="$(python3 - << 'PYMSG'
 import os, sys
@@ -518,9 +525,11 @@ PYMSG
       if [ "${REMOTE_PR_TREE}" = "${NEW_TREE}" ]; then
         COMMIT_SHA_OUT="$(git rev-parse --short "refs/remotes/origin/${DELIVERED_BRANCH}")"
         PUSH_END="$(date +%s)"
-        echo "[INFO] Remote PR branch '${DELIVERED_BRANCH}' already matches tree ${NEW_TREE} (commit ${COMMIT_SHA_OUT}); skipping duplicate push and PR creation."
+        echo "[INFO] Remote PR branch '${DELIVERED_BRANCH}' already matches tree ${NEW_TREE} (commit ${COMMIT_SHA_OUT}); skipping duplicate push."
         echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
         emit_output "has_changes" "false"
+        emit_output "pr_ready" "true"
+        emit_output "pr_tree_unchanged" "true"
         emit_output "delivered_branch" "${DELIVERED_BRANCH}"
         emit_output "base_branch" "${BASE_BRANCH}"
         emit_output "commit_sha" "${COMMIT_SHA_OUT}"
@@ -537,6 +546,8 @@ PYMSG
         echo "[INFO] Updated PR branch ${DELIVERED_BRANCH} to commit ${COMMIT_SHA_OUT} (mode=pr)"
         echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
         emit_output "has_changes" "true"
+        emit_output "pr_ready" "true"
+        emit_output "pr_tree_unchanged" "false"
         emit_output "delivered_branch" "${DELIVERED_BRANCH}"
         emit_output "base_branch" "${BASE_BRANCH}"
         emit_output "commit_sha" "${COMMIT_SHA_OUT}"
@@ -554,6 +565,8 @@ PYMSG
       echo "[INFO] Pushed new PR branch ${DELIVERED_BRANCH} at commit ${COMMIT_SHA_OUT} (mode=pr)"
       echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
       emit_output "has_changes" "true"
+      emit_output "pr_ready" "true"
+      emit_output "pr_tree_unchanged" "false"
       emit_output "delivered_branch" "${DELIVERED_BRANCH}"
       emit_output "base_branch" "${BASE_BRANCH}"
       emit_output "commit_sha" "${COMMIT_SHA_OUT}"

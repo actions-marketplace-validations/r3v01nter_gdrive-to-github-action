@@ -89,7 +89,7 @@ outputs:
     description: "Short SHA of the delivered commit (when has_changes='true') or matching PR commit."
     value: ${{ steps.deliver.outputs.commit_sha }}
   pr_url:
-    description: "URL of the opened or updated Pull Request (when push_mode='pr' and has_changes='true')."
+    description: "URL of the opened, updated, or reused Pull Request (when push_mode='pr' and pr_ready='true')."
     value: ${{ steps.open_pr.outputs.pr_url }}
   staged_count:
     description: "Number of staged files that passed guardrails."
@@ -203,13 +203,14 @@ runs:
 
     - name: Open or update Pull Request (when push_mode=pr)
       id: open_pr
-      if: steps.validate.outputs.push_mode == 'pr' && steps.deliver.outputs.has_changes == 'true'
+      if: steps.validate.outputs.push_mode == 'pr' && steps.deliver.outputs.pr_ready == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}
         PR_HEAD: ${{ steps.deliver.outputs.delivered_branch }}
         PR_BASE: ${{ steps.deliver.outputs.base_branch }}
         PR_COMMIT: ${{ steps.deliver.outputs.commit_sha }}
+        PR_TREE_UNCHANGED: ${{ steps.deliver.outputs.pr_tree_unchanged }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
       run: |
         set -euo pipefail

@@ -96,7 +96,19 @@ assert_fail "protected-github-dir" "protected directory" "PROTECTED_PATH_BLOCKED
 assert_fail "nested-protected-github-dir" "protected directory" "PROTECTED_PATH_BLOCKED" INPUT_TARGET_SUBDIR="docs/.github/workflows"
 assert_fail "nested-protected-git-dir" "protected directory" "PROTECTED_PATH_BLOCKED" INPUT_TARGET_SUBDIR="sub/.git"
 assert_fail "nested-protected-vscode-dir" "protected directory" "PROTECTED_PATH_BLOCKED" INPUT_TARGET_SUBDIR="a/.VSCode/settings"
+assert_fail "nested-protected-idea-dir" "protected directory" "PROTECTED_PATH_BLOCKED" INPUT_TARGET_SUBDIR="proj/.idea"
 assert_fail "nested-protected-husky-dir" "protected directory" "PROTECTED_PATH_BLOCKED" INPUT_TARGET_SUBDIR="pkg/.husky"
+assert_fail "target-subdir-agent-dir-blocked" "AI agent config directory" "AGENT_CONFIG_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".cursor/rules" RAW_ALLOW_AGENT_CONFIG_FILES="false"
+assert_fail "target-subdir-nested-continue-blocked" "AI agent config directory" "AGENT_CONFIG_BLOCKED" \
+  INPUT_TARGET_SUBDIR="docs/.continue" RAW_ALLOW_AGENT_CONFIG_FILES="false"
+AGENT_DIR_WARN="$(run_validate INPUT_TARGET_SUBDIR=".cursor/rules" RAW_ALLOW_AGENT_CONFIG_FILES="true" 2>&1)"
+if ! printf '%s' "${AGENT_DIR_WARN}" | grep -q '::warning::allow_agent_config_files=true'; then
+  echo "::error::[FAIL] target-subdir-agent-dir-opt-in missing warning: ${AGENT_DIR_WARN}"
+  exit 1
+fi
+grep -q '^clean_subdir=\.cursor/rules$' "${TMP_DIR}/out.txt"
+echo "[PASS] target-subdir-agent-dir-opt-in-warns"
 assert_fail "subdir-traversal" "containing '..'" "INVALID_INPUT" INPUT_TARGET_SUBDIR="docs/../secret"
 
 # 7. Strict GDRIVE_SA_JSON schema checks

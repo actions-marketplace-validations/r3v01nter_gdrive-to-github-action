@@ -312,15 +312,19 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
             echo ""
             echo "<details><summary>Planned deletion list (${DELETE_COUNT} item(s), sorted)</summary>"
             echo ""
-            printf '%s\n' "${DELETE_LIST}" | python3 - "${DELETE_COUNT}" << 'PYDEL'
+            DEL_TMP="$(mktemp)"
+            printf '%s\n' "${DELETE_LIST}" > "${DEL_TMP}"
+            python3 - "${DELETE_COUNT}" "${DEL_TMP}" << 'PYDEL'
 import re
 import sys
 
 total = int(sys.argv[1])
-lines = [
-    re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", raw.rstrip("\r\n"))
-    for raw in sys.stdin
-]
+del_path = sys.argv[2]
+with open(del_path, "r", encoding="utf-8", errors="replace") as fh:
+    lines = [
+        re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", raw.rstrip("\r\n"))
+        for raw in fh
+    ]
 shown = lines[:500]
 max_tildes = max((len(m.group(0)) for s in shown for m in re.finditer(r"~+", s)), default=0)
 fence = "~" * max(4, max_tildes + 1)
@@ -331,6 +335,7 @@ if total > 500:
     print(f"... (truncated; showing first 500 of {total})")
 print(fence)
 PYDEL
+            rm -f "${DEL_TMP}"
             echo "</details>"
           else
             echo "> Privacy guard: Filenames are redacted on public repositories when \`debug_listing=false\`. Re-run PREVIEW with \`debug_listing=true\` only if every filename is safe to expose publicly."

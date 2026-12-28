@@ -61,13 +61,13 @@ DEBUG_LISTING="$(normalize_bool "debug_listing" "${RAW_DEBUG_LISTING:-}" "false"
 MIRROR_DELETE="$(normalize_bool "mirror_delete" "${RAW_MIRROR_DELETE:-}" "false")"
 SKIP_NESTED_ZIPS="$(normalize_bool "skip_nested_zips" "${RAW_SKIP_NESTED_ZIPS:-}" "false")"
 
-CLEAN_EXPORT_FORMATS="$(printf '%s' "${RAW_EXPORT_FORMATS:-md,docx,xlsx,pptx,pdf}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+CLEAN_EXPORT_FORMATS="$(printf '%s' "${RAW_EXPORT_FORMATS:-md,csv,pptx,pdf}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
 if [ -z "${CLEAN_EXPORT_FORMATS}" ]; then
-  CLEAN_EXPORT_FORMATS="md,docx,xlsx,pptx,pdf"
+  CLEAN_EXPORT_FORMATS="md,csv,pptx,pdf"
 fi
 ALLOWED_FORMATS_RE='^(md|docx|xlsx|pptx|pdf|txt|csv|tsv|html|rtf|odt|ods|odp|epub|svg|png|jpg|jpeg)(,(md|docx|xlsx|pptx|pdf|txt|csv|tsv|html|rtf|odt|ods|odp|epub|svg|png|jpg|jpeg))*$'
 if ! printf '%s' "${CLEAN_EXPORT_FORMATS}" | grep -Eq "${ALLOWED_FORMATS_RE}"; then
-  echo "::error::Invalid google_docs_export_formats='${CLEAN_EXPORT_FORMATS}' (expected comma-separated formats such as md,docx,xlsx,pptx,pdf)."
+  echo "::error::Invalid google_docs_export_formats='${CLEAN_EXPORT_FORMATS}' (expected comma-separated formats such as md,csv,pptx,pdf)."
   exit 1
 fi
 
@@ -177,6 +177,27 @@ else
   echo "[INFO] Target directory: ${CLEAN_SUBDIR}"
 fi
 
+if [[ "${RAW_TARGET_BRANCH:-}" == *$'\n'* || "${RAW_TARGET_BRANCH:-}" == *$'\r'* ]]; then
+  echo "::error::target_branch must not contain newline characters."
+  exit 1
+fi
+CLEAN_TARGET_BRANCH="$(printf '%s' "${RAW_TARGET_BRANCH:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+if [ -n "${CLEAN_TARGET_BRANCH}" ]; then
+  if [[ "${CLEAN_TARGET_BRANCH}" == -* || "${CLEAN_TARGET_BRANCH}" == */merge || "${CLEAN_TARGET_BRANCH}" == *..* ]]; then
+    echo "::error::Invalid target_branch '${CLEAN_TARGET_BRANCH}'."
+    exit 1
+  fi
+  if command -v git >/dev/null 2>&1; then
+    if ! git check-ref-format --branch "${CLEAN_TARGET_BRANCH}" >/dev/null 2>&1; then
+      echo "::error::Invalid git branch name for target_branch='${CLEAN_TARGET_BRANCH}'."
+      exit 1
+    fi
+  elif ! printf '%s' "${CLEAN_TARGET_BRANCH}" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+    echo "::error::Invalid branch name for target_branch='${CLEAN_TARGET_BRANCH}'."
+    exit 1
+  fi
+fi
+
 emit_output "unzip_archives" "${UNZIP_ARCHIVES}"
 emit_output "export_google_docs" "${EXPORT_GOOGLE_DOCS}"
 emit_output "google_docs_export_formats" "${CLEAN_EXPORT_FORMATS}"
@@ -187,6 +208,7 @@ emit_output "expected_delete_count" "${EXPECTED_DELETE_COUNT}"
 emit_output "expected_delete_hash" "${EXPECTED_DELETE_HASH}"
 emit_output "skip_nested_zips" "${SKIP_NESTED_ZIPS}"
 emit_output "push_mode" "${CLEAN_PUSH_MODE}"
+emit_output "target_branch" "${CLEAN_TARGET_BRANCH}"
 emit_output "exempt_gh_sha256" "${CLEAN_EXEMPT}"
 emit_output "max_age" "${CLEAN_MAX_AGE}"
 emit_output "is_root_target" "${IS_ROOT_TARGET}"

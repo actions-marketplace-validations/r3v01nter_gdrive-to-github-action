@@ -6,7 +6,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PULL_SH="${REPO_ROOT}/src/pull.sh"
-PINNED_SHA256="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
+PINNED_SHA256_AMD64="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
+PINNED_SHA256_ARM64="3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698"
 
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
@@ -31,20 +32,37 @@ LAST_LOG=""
 FAKE_BIN="${TMP_ROOT}/bin"
 mkdir -p "${FAKE_BIN}"
 
+cat > "${FAKE_BIN}/uname" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  -s) echo "${FAKE_UNAME_S:-Linux}" ;;
+  -m) echo "${FAKE_UNAME_M:-x86_64}" ;;
+  *) /usr/bin/uname "$@" ;;
+esac
+EOF
+chmod +x "${FAKE_BIN}/uname"
+
 cat > "${FAKE_BIN}/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 out=""
+url=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-o" ]; then
     shift
     out="$1"
+  elif [[ "$1" == https://* ]]; then
+    url="$1"
   fi
   shift
 done
 if [ -z "${out}" ]; then
   echo "stub curl: missing -o" >&2
   exit 1
+fi
+if [ -n "${FAKE_CURL_LOG:-}" ]; then
+  printf '%s\n' "${url}" >> "${FAKE_CURL_LOG}"
 fi
 printf 'stub-rclone-zip\n' > "${out}"
 EOF
@@ -54,10 +72,11 @@ cat > "${FAKE_BIN}/sha256sum" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 line="\$(cat)"
+expected="\${EXPECTED_PINNED_SHA256:-${PINNED_SHA256_AMD64}}"
 case "\${line}" in
-  "${PINNED_SHA256}  "*) exit 0 ;;
+  "\${expected}  "*) exit 0 ;;
   *)
-    echo "stub sha256sum: unexpected hash line: \${line}" >&2
+    echo "stub sha256sum: unexpected hash line: \${line} (expected \${expected})" >&2
     exit 1
     ;;
 esac
@@ -79,8 +98,9 @@ if [ -z "${dest}" ]; then
   echo "stub unzip: missing -d" >&2
   exit 1
 fi
-mkdir -p "${dest}/rclone-v1.76.1-linux-amd64"
-cat > "${dest}/rclone-v1.76.1-linux-amd64/rclone" <<'FAKE_RCLONE'
+rclone_dir="${dest}/rclone-v1.76.1-${EXPECTED_RCLONE_ARCH:-linux-amd64}"
+mkdir -p "${rclone_dir}"
+cat > "${rclone_dir}/rclone" <<'FAKE_RCLONE'
 #!/usr/bin/env bash
 set -euo pipefail
 sub="${1:-}"
@@ -99,6 +119,14 @@ if [ "${sub}" = "size" ]; then
   fi
   exit 0
 fi
+if [ "${sub}" = "lsf" ]; then
+  if [ -n "${FAKE_LSF_OUT:-}" ]; then
+    printf '%s' "${FAKE_LSF_OUT}"
+  else
+    printf 'sample.md\n'
+  fi
+  exit 0
+fi
 if [ "${sub}" = "copy" ]; then
   raw_dir="${3:-}"
   if [ -n "${raw_dir}" ]; then
@@ -110,7 +138,7 @@ fi
 echo "stub rclone: unexpected subcommand '${sub}'" >&2
 exit 1
 FAKE_RCLONE
-chmod +x "${dest}/rclone-v1.76.1-linux-amd64/rclone"
+chmod +x "${rclone_dir}/rclone"
 EOF
 chmod +x "${FAKE_BIN}/unzip"
 
@@ -134,13 +162,13 @@ run_pull() {
 assert_creds_cleaned() {
   local case_name="$1"
   local rt="${TMP_ROOT}/${case_name}"
-  if [ -e "${rt}/gdrive-sa.json" ] || [ -e "${rt}/rclone.conf" ]; then
-    echo "::error::[FAIL] ${case_name}: credential files were not cleaned up by trap EXIT"
+  if [ -e "${rt}/gdrive-sa.json" ] || [ -e "${rt}/rclone.conf" ] || [ -e "${rt}/gdrive_lsf.txt" ]; then
+    echo "::error::[FAIL] ${case_name}: temporary credential or lsf files were not cleaned up by trap EXIT"
     exit 1
   fi
 }
 
-# 1. export_google_docs=false passes --drive-skip-gdocs and cleans credentials
+# 1. export_google_docs=false passes --drive-skip-gdocs, --fast-list, and cleans credentials
 LAST_LOG="${TMP_ROOT}/skip_gdocs/rclone.log"
 if ! LAST_OUT="$(run_pull "skip_gdocs" EXPORT_GOOGLE_DOCS=false FAKE_SIZE_JSON='{"count":2,"bytes":128}' 2>&1)"; then
   echo "::error::[FAIL] skip_gdocs exited non-zero:" >&2
@@ -148,26 +176,27 @@ if ! LAST_OUT="$(run_pull "skip_gdocs" EXPORT_GOOGLE_DOCS=false FAKE_SIZE_JSON='
   exit 1
 fi
 OUT1="${LAST_OUT}"
-grep -q '^size .*--drive-skip-gdocs' "${TMP_ROOT}/skip_gdocs/rclone.log"
+grep -q '^size .*--fast-list.*--drive-skip-gdocs' "${TMP_ROOT}/skip_gdocs/rclone.log"
+grep -q '^lsf -R --files-only .*--fast-list' "${TMP_ROOT}/skip_gdocs/rclone.log"
+grep -q '^copy .*--fast-list' "${TMP_ROOT}/skip_gdocs/rclone.log"
 if grep -q -- '--drive-export-formats' "${TMP_ROOT}/skip_gdocs/rclone.log"; then
   echo "::error::[FAIL] skip_gdocs unexpectedly passed --drive-export-formats"
   exit 1
 fi
-grep -q '^copy ' "${TMP_ROOT}/skip_gdocs/rclone.log"
 assert_creds_cleaned "skip_gdocs"
 if ! printf '%s' "${OUT1}" | grep -q 'Pre-download count=2, bytes=128'; then
   echo "::error::[FAIL] skip_gdocs missing pre-download summary: ${OUT1}"
   exit 1
 fi
-echo "[PASS] pull-skip-gdocs-and-cleanup"
+echo "[PASS] pull-skip-gdocs-fast-list-and-cleanup"
 
 # 2. export_google_docs=true passes --drive-export-formats and --max-age
 run_pull "export_md" \
   EXPORT_GOOGLE_DOCS=true \
-  GOOGLE_DOCS_EXPORT_FORMATS="md,pdf" \
+  GOOGLE_DOCS_EXPORT_FORMATS="md,csv" \
   MAX_AGE="7d" \
   FAKE_SIZE_JSON='{"count":1,"bytes":64}' >/dev/null 2>&1
-grep -q -- '--drive-export-formats md,pdf' "${TMP_ROOT}/export_md/rclone.log"
+grep -q -- '--drive-export-formats md,csv' "${TMP_ROOT}/export_md/rclone.log"
 grep -q -- '--max-age 7d' "${TMP_ROOT}/export_md/rclone.log"
 if grep -q -- '--drive-skip-gdocs' "${TMP_ROOT}/export_md/rclone.log"; then
   echo "::error::[FAIL] export_md unexpectedly passed --drive-skip-gdocs"
@@ -231,5 +260,60 @@ if grep -q '^copy ' "${TMP_ROOT}/max_bytes/rclone.log"; then
 fi
 assert_creds_cleaned "max_bytes"
 echo "[PASS] pull-blocks-max-raw-bytes-and-cleans-creds"
+
+# 5. Duplicate Drive paths fail closed before copy; redact names when debug_listing=false
+DUP_LIST=$'docs/dup.md\ndocs/unique.md\ndocs/dup.md\n'
+if OUT_DUP_QUIET="$(run_pull "dup_quiet" DEBUG_LISTING=false FAKE_LSF_OUT="${DUP_LIST}" 2>&1)"; then
+  echo "::error::[FAIL] dup_quiet should have failed on duplicate paths"
+  exit 1
+fi
+if ! printf '%s' "${OUT_DUP_QUIET}" | grep -q 'Found 1 duplicate relative path'; then
+  echo "::error::[FAIL] dup_quiet missing duplicate count error: ${OUT_DUP_QUIET}"
+  exit 1
+fi
+if printf '%s' "${OUT_DUP_QUIET}" | grep -q 'docs/dup.md'; then
+  echo "::error::[FAIL] dup_quiet leaked duplicate filename when debug_listing=false"
+  exit 1
+fi
+if grep -q '^copy ' "${TMP_ROOT}/dup_quiet/rclone.log"; then
+  echo "::error::[FAIL] dup_quiet invoked rclone copy despite duplicate paths"
+  exit 1
+fi
+assert_creds_cleaned "dup_quiet"
+echo "[PASS] pull-blocks-duplicate-paths-redacted"
+
+if OUT_DUP_DBG="$(run_pull "dup_debug" DEBUG_LISTING=true FAKE_LSF_OUT="${DUP_LIST}" 2>&1)"; then
+  echo "::error::[FAIL] dup_debug should have failed on duplicate paths"
+  exit 1
+fi
+if ! printf '%s' "${OUT_DUP_DBG}" | grep -q 'docs/dup.md'; then
+  echo "::error::[FAIL] dup_debug should show duplicate path when debug_listing=true: ${OUT_DUP_DBG}"
+  exit 1
+fi
+assert_creds_cleaned "dup_debug"
+echo "[PASS] pull-blocks-duplicate-paths-debug-listing"
+
+# 6. ARM64 architecture selects pinned linux-arm64 archive and hash; unknown arch fails closed
+ARM_CURL_LOG="${TMP_ROOT}/arm64_curl.log"
+: > "${ARM_CURL_LOG}"
+run_pull "arm64" \
+  FAKE_UNAME_M="aarch64" \
+  EXPECTED_RCLONE_ARCH="linux-arm64" \
+  EXPECTED_PINNED_SHA256="${PINNED_SHA256_ARM64}" \
+  FAKE_CURL_LOG="${ARM_CURL_LOG}" >/dev/null 2>&1
+grep -q 'rclone-v1.76.1-linux-arm64.zip' "${ARM_CURL_LOG}"
+assert_creds_cleaned "arm64"
+echo "[PASS] pull-arm64-pinned-binary"
+
+if OUT_BAD_ARCH="$(run_pull "bad_arch" FAKE_UNAME_M="riscv64" 2>&1)"; then
+  echo "::error::[FAIL] bad_arch should have failed"
+  exit 1
+fi
+if ! printf '%s' "${OUT_BAD_ARCH}" | grep -q 'Unsupported runner architecture'; then
+  echo "::error::[FAIL] bad_arch missing architecture error: ${OUT_BAD_ARCH}"
+  exit 1
+fi
+assert_creds_cleaned "bad_arch"
+echo "[PASS] pull-rejects-unsupported-arch"
 
 echo "All pull.sh offline tests passed."

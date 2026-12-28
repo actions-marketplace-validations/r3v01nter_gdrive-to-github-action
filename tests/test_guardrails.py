@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import os
@@ -33,6 +34,15 @@ FAKE_GHO = "gho" + "_" + "W" * 24
 FAKE_AWS = "AKIA" + "0123456789ABCDEF"
 FAKE_GOOGLE = "AIza" + "A" * 24
 FAKE_SK = "sk" + "-" + "B" * 24
+FAKE_PGP_PRIV = "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG"
+FAKE_STRIPE_SK = "sk" + "_live_" + "C" * 24
+FAKE_STRIPE_RK = "rk" + "_live_" + "D" * 24
+FAKE_SLACK_BOT = "xoxb" + "-" + "1234567890-1234567890-abcdefghijkl"
+FAKE_SLACK_APP = "xapp" + "-1-" + "A0123456789-1234567890-abcdef"
+FAKE_GITLAB = "glpat" + "-" + "E" * 22
+FAKE_HF = "hf" + "_" + "F" * 24
+FAKE_NPM = "npm" + "_" + "G" * 24
+FAKE_SENDGRID = "SG" + "." + "H" * 22 + "." + "I" * 43
 
 
 class GuardrailsTestSuite(unittest.TestCase):
@@ -271,6 +281,15 @@ class GuardrailsTestSuite(unittest.TestCase):
                 '{"type": "service_account", "private_key": "' + "-----BEGIN " + 'PRIVATE KEY-----\\nMIIB"}',
                 encoding="utf-8",
             )
+            (raw / "j.txt").write_text(FAKE_PGP_PRIV, encoding="utf-8")
+            (raw / "k.txt").write_text(FAKE_STRIPE_SK, encoding="utf-8")
+            (raw / "k2.txt").write_text(FAKE_STRIPE_RK, encoding="utf-8")
+            (raw / "l.txt").write_text(FAKE_SLACK_BOT, encoding="utf-8")
+            (raw / "l2.txt").write_text(FAKE_SLACK_APP, encoding="utf-8")
+            (raw / "m.txt").write_text(FAKE_GITLAB, encoding="utf-8")
+            (raw / "n.txt").write_text(FAKE_HF, encoding="utf-8")
+            (raw / "o.txt").write_text(FAKE_NPM, encoding="utf-8")
+            (raw / "p.txt").write_text(FAKE_SENDGRID, encoding="utf-8")
 
         with self.assertRaises(guardrails.GuardrailError) as ctx:
             self._run_case(setup)
@@ -285,9 +304,19 @@ class GuardrailsTestSuite(unittest.TestCase):
             "SUSPECTED_SECRET:API_KEY_SK",
             "SUSPECTED_SECRET:GITHUB_TOKEN",
             "SUSPECTED_SECRET:GCP_SA_JSON",
+            "SUSPECTED_SECRET:STRIPE_KEY",
+            "SUSPECTED_SECRET:SLACK_TOKEN",
+            "SUSPECTED_SECRET:GITLAB_TOKEN",
+            "SUSPECTED_SECRET:HUGGINGFACE_TOKEN",
+            "SUSPECTED_SECRET:NPM_TOKEN",
+            "SUSPECTED_SECRET:SENDGRID_API_KEY",
         ):
             self.assertIn(marker, msg)
-        for secret_val in (FAKE_JWT, FAKE_DB, FAKE_GHO, FAKE_AWS, FAKE_GOOGLE, FAKE_SK, "s3cr3tPass"):
+        for secret_val in (
+            FAKE_JWT, FAKE_DB, FAKE_GHO, FAKE_AWS, FAKE_GOOGLE, FAKE_SK, "s3cr3tPass",
+            FAKE_STRIPE_SK, FAKE_STRIPE_RK, FAKE_SLACK_BOT, FAKE_SLACK_APP,
+            FAKE_GITLAB, FAKE_HF, FAKE_NPM, FAKE_SENDGRID,
+        ):
             self.assertNotIn(secret_val, msg)
 
     def test_utf16_cross_chunk_and_single_nul_polyglot(self):
@@ -346,6 +375,48 @@ class GuardrailsTestSuite(unittest.TestCase):
         self.assertFalse(guardrails.is_id3v2_audio(bad_version))
         self.assertFalse(guardrails.is_id3v2_audio(bad_revision))
         self.assertFalse(guardrails.is_id3v2_audio(bad_synchsafe))
+
+    def test_ascii_magic_polyglots_scanned_while_real_binaries_skipped(self):
+        polyglots = {
+            "gif.txt": "GIF89a\n1234567890\ntoken=" + FAKE_GH + "\n",
+            "gif_single_nul.txt": "GIF89a\x001234567890\ntoken=" + FAKE_GH + "\n",
+            "riff.txt": "RIFF1234WAVEfmt \ntoken=" + FAKE_GH + "\n",
+            "ogg.txt": "OggS0123456789012345678901234\ntoken=" + FAKE_GH + "\n",
+            "pdf.txt": "%PDF-1.7\n%comment\ntoken=" + FAKE_GH + "\n",
+            "ftyp.txt": "0000ftypisom\ntoken=" + FAKE_GH + "\n",
+            "sqlite.txt": "SQLite format 3\ntoken=" + FAKE_GH + "\n",
+        }
+        for name, content in polyglots.items():
+            with self.subTest(polyglot=name):
+                def setup(raw: pathlib.Path, target: pathlib.Path, n=name, c=content):
+                    (raw / n).write_bytes(c.encode("utf-8"))
+
+                with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:GITHUB_TOKEN"):
+                    self._run_case(setup)
+
+        real_headers = {
+            "gif": b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00",
+            "wav": b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00",
+            "ogg": b"OggS\x00\x02" + b"\x00" * 22 + b"\x01\x1e",
+            "pdf": b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n",
+            "mp4": b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+            "sqlite": b"SQLite format 3\x00\x10\x00\x01\x01",
+        }
+        for kind, hdr in real_headers.items():
+            with self.subTest(real_binary=kind):
+                self.assertIsNone(guardrails.detect_text_encoding(hdr))
+
+    def test_unzip_disabled_warns_about_unscanned_zip(self):
+        def setup(raw: pathlib.Path, target: pathlib.Path):
+            with zipfile.ZipFile(raw / "archive.zip", "w") as zf:
+                zf.writestr("inside.md", "# inside")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            res = self._run_case(setup, unzip_archives=False)
+        self.assertEqual(res.staged_count, 1)
+        self.assertEqual(res.unzipped_count, 0)
+        self.assertIn("::warning::unzip_archives=false", buf.getvalue())
 
     def test_root_scan_prunes_git_dir(self):
         with tempfile.TemporaryDirectory() as td:

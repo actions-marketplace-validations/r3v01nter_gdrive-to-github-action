@@ -89,6 +89,8 @@ jobs:
                       if step.get("id") not in ("validate", "pull"):
                           if "GDRIVE_SA_JSON" in env_map or "GDRIVE_FOLDER_ID" in env_map:
                               errors.append(f"[SECRET_SCOPE] Drive secrets leaked into step {step.get('id')}")
+                      if step.get("id") != "deliver" and "GITHUB_TOKEN" in env_map:
+                          errors.append(f"[SECRET_SCOPE] GITHUB_TOKEN leaked into step {step.get('id')}")
                       if step.get("id") != "open_pr" and "GH_TOKEN" in env_map:
                           errors.append(f"[SECRET_SCOPE] GH_TOKEN leaked into step {step.get('id')}")
               elif yp.name == "dependabot.yml":
@@ -97,6 +99,29 @@ jobs:
               else:
                   if "jobs" not in data:
                       errors.append(f"[INVALID_YAML] {yp.relative_to(root)} missing jobs")
+
+          # 3b. Enforce 100% outputs parity between action.yml and sync-reusable.yml
+          action_data = yaml.safe_load((root / "action.yml").read_text(encoding="utf-8"))
+          reusable_data = yaml.safe_load((root / ".github/workflows/sync-reusable.yml").read_text(encoding="utf-8"))
+          on_block = reusable_data.get("on", reusable_data.get(True, {}))
+          action_outputs = set((action_data.get("outputs") or {}).keys())
+          wc_outputs = set(((on_block.get("workflow_call") or {}).get("outputs") or {}).keys())
+          job_outputs = set(((reusable_data.get("jobs") or {}).get("sync", {}).get("outputs") or {}).keys())
+          if not action_outputs or action_outputs != wc_outputs or action_outputs != job_outputs:
+              errors.append(
+                  f"[OUTPUTS_DRIFT] action={sorted(action_outputs)} wc={sorted(wc_outputs)} job={sorted(job_outputs)}"
+              )
+
+          # 3c. Reject stale mixed-case repository slug
+          stale_slug = "Gdrive" + "-to-" + "Github-Action"
+          for f in sorted(root.rglob("*")):
+              if not f.is_file() or ".git" in f.parts:
+                  continue
+              try:
+                  if stale_slug in f.read_text(encoding="utf-8"):
+                      errors.append(f"[STALE_REPO_SLUG] {f.relative_to(root)}")
+              except Exception:
+                  continue
 
           # 4. Validate Python syntax for src/ and tests/
           for py in sorted(root.rglob("*.py")):

@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: ""
+      target_branch:
+        description: "Optional expected branch name (defaults to actual checked-out branch)."
+        required: false
+        type: string
+        default: ""
       unzip_archives:
         description: "Safely extract .zip archives and skip raw .zip files."
         required: false
@@ -22,7 +27,7 @@ on:
         description: "Export formats when export_google_docs=true."
         required: false
         type: string
-        default: "md,docx,xlsx,pptx,pdf"
+        default: "md,csv,pptx,pdf"
       push_mode:
         description: "Delivery mode: 'direct' or 'pr'."
         required: false
@@ -68,6 +73,34 @@ on:
         required: true
       GDRIVE_FOLDER_ID:
         required: true
+    outputs:
+      has_changes:
+        description: "'true' if a commit was created and pushed, otherwise 'false'."
+        value: ${{ jobs.sync.outputs.has_changes }}
+      delivered_branch:
+        description: "Branch name that received the commit (when has_changes='true')."
+        value: ${{ jobs.sync.outputs.delivered_branch }}
+      commit_sha:
+        description: "Short SHA of the delivered commit (when has_changes='true')."
+        value: ${{ jobs.sync.outputs.commit_sha }}
+      pr_url:
+        description: "URL of the opened Pull Request (when push_mode='pr' and has_changes='true')."
+        value: ${{ jobs.sync.outputs.pr_url }}
+      staged_count:
+        description: "Number of staged files that passed guardrails."
+        value: ${{ jobs.sync.outputs.staged_count }}
+      staged_bytes:
+        description: "Total size in bytes of staged files that passed guardrails."
+        value: ${{ jobs.sync.outputs.staged_bytes }}
+      ignored_count:
+        description: "Number of staged files skipped by .gitignore during git add."
+        value: ${{ jobs.sync.outputs.ignored_count }}
+      planned_deletions:
+        description: "Planned deletion count when mirror_delete=true."
+        value: ${{ jobs.sync.outputs.planned_deletions }}
+      delete_snapshot_token:
+        description: "Two-phase deletion snapshot token (DELETE:<count>:<sha256_16>) when mirror_delete=true."
+        value: ${{ jobs.sync.outputs.delete_snapshot_token }}
 
 permissions:
   contents: write
@@ -83,6 +116,16 @@ jobs:
     timeout-minutes: 25
     env:
       VAR_TARGET_SUBDIR: ${{ vars.TARGET_SUBDIR }}
+    outputs:
+      has_changes: ${{ steps.sync_action.outputs.has_changes }}
+      delivered_branch: ${{ steps.sync_action.outputs.delivered_branch }}
+      commit_sha: ${{ steps.sync_action.outputs.commit_sha }}
+      pr_url: ${{ steps.sync_action.outputs.pr_url }}
+      staged_count: ${{ steps.sync_action.outputs.staged_count }}
+      staged_bytes: ${{ steps.sync_action.outputs.staged_bytes }}
+      ignored_count: ${{ steps.sync_action.outputs.ignored_count }}
+      planned_deletions: ${{ steps.sync_action.outputs.planned_deletions }}
+      delete_snapshot_token: ${{ steps.sync_action.outputs.delete_snapshot_token }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,13 +133,17 @@ jobs:
           fetch-depth: 10
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
-      # so invoke this repository's root composite Action directly. Pin to a full commit SHA for high-security use.
+      # so invoke this repository's root composite Action directly.
+      # Release process: before tagging v1.0.0, perform a two-step release commit pinning this ref to the
+      # frozen action.yml/src/ commit's full 40-char SHA for an immutable supply chain.
       - name: Sync Google Drive folder
-        uses: r3v01nter/Gdrive-to-Github-Action@v1.0.0
+        id: sync_action
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
           target_subdir: ${{ inputs.target_subdir }}
+          target_branch: ${{ inputs.target_branch }}
           unzip_archives: ${{ inputs.unzip_archives }}
           export_google_docs: ${{ inputs.export_google_docs }}
           google_docs_export_formats: ${{ inputs.google_docs_export_formats }}

@@ -28,15 +28,15 @@ jobs:
 
       - name: Sync from Google Drive
         id: gdrive
-        # For high-security deployments, pin to a full commit SHA instead of @v1.0.0.
-        uses: r3v01nter/Gdrive-to-Github-Action@v1.0.0
+        # Before v1.0.0 is tagged, tracks @main. Pin to @v1.0.0 or a full 40-char commit SHA in production.
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
           target_subdir: ${{ inputs.target_subdir || 'docs/inbox' }}
           unzip_archives: true
           export_google_docs: true
-          google_docs_export_formats: "md,docx,xlsx,pptx,pdf"
+          google_docs_export_formats: "md,csv,pptx,pdf"
           push_mode: pr
 
       - name: Report outcome

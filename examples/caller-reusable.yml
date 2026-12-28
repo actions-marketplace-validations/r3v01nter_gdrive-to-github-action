@@ -37,8 +37,8 @@ permissions:
 
 jobs:
   sync:
-    # For high-security deployments, pin to a full commit SHA instead of @v1.0.0.
-    uses: r3v01nter/Gdrive-to-Github-Action/.github/workflows/sync-reusable.yml@v1.0.0
+    # Before v1.0.0 is tagged, tracks @main. Pin to @v1.0.0 or a full 40-char commit SHA in production.
+    uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@main
     with:
       target_subdir: ${{ inputs.target_subdir }}
       export_google_docs: ${{ inputs.export_google_docs }}

@@ -18,10 +18,10 @@ Removing a file or pushing a new commit does **not** revoke an exposed secret. R
 ## Security Model & Limitations
 
 - **Read-only Drive access**: `rclone` is configured with `scope = drive.readonly`. Always share only the dedicated source folder with your Service Account.
-- **Minimal token scope**: Drive secrets are scoped strictly to input validation and download steps and deleted on step exit and via `if: always()`. `github_token` is scoped strictly to the Pull Request creation step.
-- **Public repository summaries**: `mirror_delete=true` snapshot previews redact filenames on public repositories unless `debug_listing=true` is explicitly enabled.
-- **Regex scanner scope**: automated checks catch high-confidence credential filenames and 9 secret patterns, but **cannot detect personal data such as ID numbers, invoices, or sensitive photos**. Review Pull Requests (`push_mode: pr`) when ingesting untrusted content.
-- **Runner requirements**: pinned `rclone v1.76.1` targets `Linux/x86_64` GitHub-hosted runners (`ubuntu-latest`) with SHA-256 verification.
+- **Minimal token scope**: Drive secrets are scoped strictly to input validation and download steps (`0600`, deleted on step exit and via `if: always()`). `github_token` is scoped strictly to `deliver` (via an ephemeral `GIT_ASKPASS` script reading from env, never written to `.git/config` or argv) and the Pull Request creation step.
+- **Public repository summaries**: `mirror_delete=true` snapshot previews, Drive duplicate-path errors, and `.gitignore` drop warnings redact filenames on public repositories unless `debug_listing=true` is explicitly enabled.
+- **Regex scanner scope & binary boundaries**: automated checks catch high-confidence credential filenames and 15 secret patterns, but **cannot detect personal data such as ID numbers, invoices, or sensitive photos**, and do **not** inspect inside binary office/media formats (`.docx`, `.xlsx`, `.pptx`, `.pdf`) or unextracted `.zip` archives when `unzip_archives=false` (a warning is emitted). Default Google Workspace exports (`md,csv,pptx,pdf`) keep Docs and Sheets plaintext-scannable. Review Pull Requests (`push_mode: pr`) when ingesting untrusted content.
+- **Runner requirements**: pinned `rclone v1.76.1` targets `Linux/x86_64` and `Linux/arm64` GitHub-hosted runners (e.g., `ubuntu-latest`, `ubuntu-24.04-arm`) with SHA-256 verification.
 
 ## Response Process
 

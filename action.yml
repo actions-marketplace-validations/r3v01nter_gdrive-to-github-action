@@ -17,6 +17,10 @@ inputs:
     description: "Destination subdir in the repo (defaults to 'inbox/gdrive'; pass '.' or 'ROOT' for repo root)."
     required: false
     default: ""
+  target_branch:
+    description: "Optional expected branch name (defaults to actual checked-out branch; aborts on mismatch or detached HEAD)."
+    required: false
+    default: ""
   unzip_archives:
     description: "Safely extract .zip archives in the source folder and skip raw .zip files."
     required: false
@@ -28,9 +32,9 @@ inputs:
   google_docs_export_formats:
     description: "Comma-separated rclone export formats when export_google_docs=true (first match per file type wins)."
     required: false
-    default: "md,docx,xlsx,pptx,pdf"
+    default: "md,csv,pptx,pdf"
   push_mode:
-    description: "Delivery mode: 'direct' (push to current ref) or 'pr' (create branch and open Pull Request)."
+    description: "Delivery mode: 'direct' (push to checked-out branch) or 'pr' (create branch and open Pull Request)."
     required: false
     default: "direct"
   commit_message:
@@ -62,7 +66,7 @@ inputs:
     required: false
     default: ""
   github_token:
-    description: "Token used only to open a Pull Request when push_mode='pr'."
+    description: "Token used for HTTPS git fetch/push in deliver and opening a Pull Request when push_mode='pr'."
     required: false
     default: ${{ github.token }}
 
@@ -85,6 +89,9 @@ outputs:
   staged_bytes:
     description: "Total size in bytes of staged files that passed guardrails."
     value: ${{ steps.guardrails.outputs.staged_bytes }}
+  ignored_count:
+    description: "Number of staged files skipped by .gitignore during git add."
+    value: ${{ steps.deliver.outputs.ignored_count }}
   planned_deletions:
     description: "Planned deletion count when mirror_delete=true."
     value: ${{ steps.deliver.outputs.planned_deletions }}
@@ -102,6 +109,7 @@ runs:
         GDRIVE_SA_JSON: ${{ inputs.gdrive_sa_json }}
         GDRIVE_FOLDER_ID: ${{ inputs.gdrive_folder_id }}
         INPUT_TARGET_SUBDIR: ${{ inputs.target_subdir }}
+        RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
         RAW_UNZIP_ARCHIVES: ${{ inputs.unzip_archives }}
         RAW_EXPORT_GOOGLE_DOCS: ${{ inputs.export_google_docs }}
         RAW_EXPORT_FORMATS: ${{ inputs.google_docs_export_formats }}
@@ -153,8 +161,10 @@ runs:
       id: deliver
       shell: bash
       env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
         IS_ROOT_TARGET: ${{ steps.validate.outputs.is_root_target }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
+        TARGET_BRANCH: ${{ steps.validate.outputs.target_branch }}
         UNZIP_ARCHIVES: ${{ steps.validate.outputs.unzip_archives }}
         EXPORT_GOOGLE_DOCS: ${{ steps.validate.outputs.export_google_docs }}
         GOOGLE_DOCS_EXPORT_FORMATS: ${{ steps.validate.outputs.google_docs_export_formats }}
@@ -182,6 +192,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github_token }}
         PR_HEAD: ${{ steps.deliver.outputs.delivered_branch }}
+        PR_BASE: ${{ steps.deliver.outputs.base_branch }}
         PR_COMMIT: ${{ steps.deliver.outputs.commit_sha }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
       run: |
@@ -194,5 +205,5 @@ runs:
       if: always()
       shell: bash
       run: |
-        rm -f "${RUNNER_TEMP}/gdrive-sa.json" "${RUNNER_TEMP}/rclone.conf"
+        rm -f "${RUNNER_TEMP}/gdrive-sa.json" "${RUNNER_TEMP}/rclone.conf" "${RUNNER_TEMP}/gdrive_lsf.txt"
         rm -rf "${RUNNER_TEMP}/rclone-dl" "${RUNNER_TEMP}/rclone-bin" "${RUNNER_TEMP}/gdrive_raw" "${RUNNER_TEMP}/gdrive_stage"

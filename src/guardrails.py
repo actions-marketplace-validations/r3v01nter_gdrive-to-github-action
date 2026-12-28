@@ -70,7 +70,7 @@ SECRET_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")),
     ("API_KEY_SK", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")),
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("PRIVATE_KEY", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+    ("PRIVATE_KEY", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")),
     (
         "GCP_SA_JSON",
         re.compile(
@@ -88,16 +88,24 @@ SECRET_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss)://[^:\s/]+:[^@\s<>{}]{4,}@"
         ),
     ),
+    ("STRIPE_KEY", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
+    (
+        "SLACK_TOKEN",
+        re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{20,}|xapp-[0-9]+-[A-Za-z0-9-]{20,})"),
+    ),
+    ("GITLAB_TOKEN", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("HUGGINGFACE_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{20,}")),
+    ("NPM_TOKEN", re.compile(r"\bnpm_[A-Za-z0-9]{20,}")),
+    ("SENDGRID_API_KEY", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{24,}")),
 )
 
-# Known binary container/executable signatures. Note: DOS "MZ" (PE header) and
-# "ID3" (ID3v2 version + synchsafe size) are validated structurally below so
-# plain text files starting with "MZ" or "ID3" are still scanned for secrets.
+# Strictly non-text binary container/executable signatures (all contain NUL,
+# control bytes, or invalid UTF-8 sequences). Pure-ASCII-prefix formats
+# (GIF8, RIFF, OggS, %PDF-, ftyp, MZ, ID3) are validated structurally AND checked
+# for real binary payload evidence below so plaintext polyglots are still scanned.
 BINARY_MAGICS: Tuple[bytes, ...] = (
     b"\x89PNG\r\n\x1a\n",
     b"\xff\xd8\xff",
-    b"GIF8",
-    b"%PDF-",
     b"PK\x03\x04",
     b"PK\x05\x06",
     b"PK\x07\x08",
@@ -106,9 +114,7 @@ BINARY_MAGICS: Tuple[bytes, ...] = (
     b"Rar!\x1a\x07",
     b"\x7fELF",
     b"\x00asm",
-    b"RIFF",
-    b"OggS",
-    b"SQLite format 3",
+    b"SQLite format 3\x00",
 )
 
 
@@ -179,6 +185,40 @@ def is_id3v2_audio(head: bytes) -> bool:
     )
 
 
+def _has_real_binary_evidence(head: bytes) -> bool:
+    """Return True only when sample bytes are non-UTF-8 or exceed 10% NUL bytes.
+
+    Plain printable ASCII/UTF-8 text (or text with a single injected NUL byte)
+    returns False so ASCII-prefix polyglots cannot bypass secret scanning.
+    """
+    if not head:
+        return False
+    if (head.count(0) / len(head)) > 0.10:
+        return True
+    try:
+        codecs.getincrementaldecoder("utf-8")(errors="strict").decode(head, final=False)
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def is_ascii_magic_binary(head: bytes) -> bool:
+    """Structurally validate ASCII-prefix formats and require real binary payload bytes."""
+    if not _has_real_binary_evidence(head):
+        return False
+    if len(head) >= 14 and head[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] in (b"WAVE", b"WEBP", b"AVI ", b"RMID", b"RMP3"):
+        return True
+    if len(head) >= 28 and head[:4] == b"OggS" and head[4] == 0:
+        return True
+    if head.startswith(b"%PDF-"):
+        return True
+    if len(head) >= 12 and head[4:8] == b"ftyp" and int.from_bytes(head[0:4], "big") >= 16:
+        return True
+    return False
+
+
 def is_known_binary_header(head: bytes) -> bool:
     if head.startswith(BINARY_MAGICS):
         return True
@@ -186,7 +226,7 @@ def is_known_binary_header(head: bytes) -> bool:
         return True
     if is_id3v2_audio(head):
         return True
-    if len(head) >= 8 and head[4:8] == b"ftyp":
+    if is_ascii_magic_binary(head):
         return True
     return False
 
@@ -504,6 +544,12 @@ def run_guardrails(
 
     violations: List[str] = []
     staged_files = [p for p in sorted(stage_resolved.rglob("*")) if p.is_file()]
+    if not unzip_archives:
+        unscanned_zips = sum(1 for p in staged_files if p.suffix.lower() == ".zip")
+        if unscanned_zips > 0:
+            print(
+                f"::warning::unzip_archives=false — {unscanned_zips} .zip archive(s) were staged without scanning their internal contents."
+            )
     total_bytes = 0
     seen_lower: dict[str, str] = {}
 

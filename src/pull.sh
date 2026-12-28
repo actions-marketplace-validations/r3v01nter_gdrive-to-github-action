@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install SHA256-pinned rclone v1.76.1, enforce pre-download ceilings, and pull read-only from Google Drive.
+# Install SHA256-pinned rclone v1.76.1 (linux-amd64 / linux-arm64), check for
+# duplicate Drive relative paths, enforce pre-download ceilings, and pull read-only.
 
 RCLONE_VERSION="v1.76.1"
-RCLONE_ZIP="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-RCLONE_SHA256="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
-RCLONE_URL="https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/${RCLONE_ZIP}"
+RCLONE_SHA256_AMD64="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
+RCLONE_SHA256_ARM64="3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698"
 
 MAX_RAW_FILES="${MAX_RAW_FILES_OVERRIDE:-5000}"
 MAX_RAW_BYTES="${MAX_RAW_BYTES_OVERRIDE:-1073741824}"   # 1 GiB raw download ceiling
@@ -28,19 +28,37 @@ RCLONE_DL="${RUNNER_TEMP}/rclone-dl"
 RCLONE_BIN_DIR="${RUNNER_TEMP}/rclone-bin"
 RCLONE_BIN="${RCLONE_BIN_DIR}/rclone"
 RAW_DIR="${RUNNER_TEMP}/gdrive_raw"
+LSF_FILE="${RUNNER_TEMP}/gdrive_lsf.txt"
 
 cleanup() {
-  rm -f "${SA_FILE}" "${RCLONE_CONF}"
+  rm -f "${SA_FILE}" "${RCLONE_CONF}" "${LSF_FILE}"
   rm -rf "${RCLONE_DL}"
 }
 trap cleanup EXIT
 
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
-if [ "${OS_NAME}" != "Linux" ] || [ "${ARCH_NAME}" != "x86_64" ]; then
-  echo "::error::Unsupported runner platform ${OS_NAME}/${ARCH_NAME}; pinned rclone binary targets Linux/x86_64."
+if [ "${OS_NAME}" != "Linux" ]; then
+  echo "::error::Unsupported runner OS '${OS_NAME}'; pinned rclone binaries target Linux only."
   exit 1
 fi
+case "${ARCH_NAME}" in
+  x86_64|amd64)
+    RCLONE_ARCH="linux-amd64"
+    RCLONE_SHA256="${RCLONE_SHA256_AMD64}"
+    ;;
+  aarch64|arm64)
+    RCLONE_ARCH="linux-arm64"
+    RCLONE_SHA256="${RCLONE_SHA256_ARM64}"
+    ;;
+  *)
+    echo "::error::Unsupported runner architecture '${ARCH_NAME}'; expected x86_64 or arm64/aarch64."
+    exit 1
+    ;;
+esac
+
+RCLONE_ZIP="rclone-${RCLONE_VERSION}-${RCLONE_ARCH}.zip"
+RCLONE_URL="https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/${RCLONE_ZIP}"
 
 if ! command -v rsync >/dev/null 2>&1; then
   echo "::error::rsync is required on runner."
@@ -53,7 +71,7 @@ mkdir -p "${RCLONE_DL}" "${RCLONE_BIN_DIR}"
 curl -fsSL --retry 3 --max-time 60 "${RCLONE_URL}" -o "${RCLONE_DL}/${RCLONE_ZIP}"
 echo "${RCLONE_SHA256}  ${RCLONE_DL}/${RCLONE_ZIP}" | sha256sum -c -
 unzip -q -o "${RCLONE_DL}/${RCLONE_ZIP}" -d "${RCLONE_DL}"
-install -m 755 "${RCLONE_DL}/rclone-${RCLONE_VERSION}-linux-amd64/rclone" "${RCLONE_BIN}"
+install -m 755 "${RCLONE_DL}/rclone-${RCLONE_VERSION}-${RCLONE_ARCH}/rclone" "${RCLONE_BIN}"
 rm -rf "${RCLONE_DL}"
 "${RCLONE_BIN}" version | sed -n '1p'
 
@@ -83,11 +101,12 @@ mkdir -p "${RAW_DIR}"
 
 RCLONE_ARGS=(
   --config "${RCLONE_CONF}"
+  --fast-list
   --transfers 4
   --checkers 8
 )
 
-EXPORT_FORMATS="${GOOGLE_DOCS_EXPORT_FORMATS:-md,docx,xlsx,pptx,pdf}"
+EXPORT_FORMATS="${GOOGLE_DOCS_EXPORT_FORMATS:-md,csv,pptx,pdf}"
 if [ "${EXPORT_GOOGLE_DOCS:-false}" = "true" ]; then
   echo "[INFO] Exporting Google Workspace docs with formats: ${EXPORT_FORMATS}"
   RCLONE_ARGS+=(--drive-export-formats "${EXPORT_FORMATS}")
@@ -125,9 +144,38 @@ if count >= warn_files or total_bytes >= warn_bytes:
     print(f"::warning::Source approaching hard ceiling (count={count}/{max_files}, bytes={total_bytes}/{max_bytes}). Archive old files or pass max_age.")
 PYSIZE
 
-if [ "${DEBUG_LISTING:-false}" = "true" ]; then
+echo "[INFO] Checking for duplicate relative paths in source folder..."
+"${RCLONE_BIN}" lsf -R --files-only "gdrive_outbox:" "${RCLONE_ARGS[@]}" > "${LSF_FILE}"
+python3 - "${DEBUG_LISTING:-false}" "${LSF_FILE}" << 'PYDUP'
+import collections
+import sys
+
+debug_listing = sys.argv[1].strip().lower() == "true"
+lsf_path = sys.argv[2]
+# Preserve leading/trailing spaces inside filenames; strip only line endings.
+with open(lsf_path, "r", encoding="utf-8", errors="replace") as fh:
+    paths = [line.rstrip("\r\n") for line in fh if line.rstrip("\r\n") != ""]
+counts = collections.Counter(paths)
+dups = sorted(p for p, c in counts.items() if c > 1)
+if dups:
+    print(
+        f"::error::Found {len(dups)} duplicate relative path(s) in Google Drive source folder. "
+        "rclone silently skips duplicate names; rename, deduplicate, or remove colliding files/exports before re-running."
+    )
+    if debug_listing:
+        for p in dups[:100]:
+            print(f"  - duplicate ({counts[p]}x): {p}")
+        if len(dups) > 100:
+            print(f"  ... ({len(dups) - 100} more)")
+    else:
+        print("[INFO] Duplicate paths are redacted when debug_listing=false.")
+    sys.exit(1)
+print(f"[INFO] Duplicate path check passed ({len(paths)} unique file path(s)).")
+PYDUP
+
+if [ "${DEBUG_LISTING:-false}" = "true" ] && [ -s "${LSF_FILE}" ]; then
   echo "[DEBUG] debug_listing=true — listing filenames in gdrive_outbox:"
-  "${RCLONE_BIN}" lsf -R "gdrive_outbox:" "${RCLONE_ARGS[@]}" 2>&1 || true
+  cat "${LSF_FILE}"
 fi
 
 echo "[INFO] Downloading files from gdrive_outbox..."

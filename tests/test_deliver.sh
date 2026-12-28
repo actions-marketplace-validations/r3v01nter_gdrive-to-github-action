@@ -441,4 +441,251 @@ if ! printf '%s' "${PR_DENY_LOG}" | grep -q "${PR_BRANCH}"; then
 fi
 echo "[PASS] pr-mode-permission-denied-actionable-hint"
 
+# --- 5. .gitignore silent drop detection (redacted vs debug, tracked file not miscounted) ---
+CASE_IGN="$(setup_repo ignore)"
+printf '*.ignored\n' > "${CASE_IGN}/work/.gitignore"
+printf 'already tracked\n' > "${CASE_IGN}/work/inbox/gdrive/tracked.ignored"
+git -C "${CASE_IGN}/work" add -f inbox/gdrive/tracked.ignored
+git -C "${CASE_IGN}/work" add .gitignore
+git -C "${CASE_IGN}/work" commit -q -m "add gitignore and tracked exception"
+git -C "${CASE_IGN}/work" push -q origin main
+
+cp -r "${CASE_IGN}/work/inbox/gdrive/." "${CASE_IGN}/stage/"
+printf 'drop 1\n' > "${CASE_IGN}/stage/secret_drop_1.ignored"
+printf 'drop 2\n' > "${CASE_IGN}/stage/secret_drop_2.ignored"
+printf 'kept ok\n' > "${CASE_IGN}/stage/kept_ok.md"
+OUT_IGN_Q="${CASE_IGN}/out_q.txt"
+SUM_IGN_Q="${CASE_IGN}/sum_q.md"
+: > "${OUT_IGN_Q}"; : > "${SUM_IGN_Q}"
+IGN_Q_LOG="$(
+  cd "${CASE_IGN}/work"
+  env STAGE_DIR="${CASE_IGN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct DEBUG_LISTING=false STAGED_COUNT=8 STAGED_BYTES=100 \
+    GITHUB_OUTPUT="${OUT_IGN_Q}" GITHUB_STEP_SUMMARY="${SUM_IGN_Q}" \
+    bash "${DELIVER_SH}" 2>&1
+)"
+if [ "$(get_out "${OUT_IGN_Q}" ignored_count)" != "2" ]; then
+  echo "::error::[FAIL] expected ignored_count=2, got $(get_out "${OUT_IGN_Q}" ignored_count): ${IGN_Q_LOG}"
+  exit 1
+fi
+if ! printf '%s' "${IGN_Q_LOG}" | grep -q '::warning::2 staged file(s) matched .gitignore'; then
+  echo "::error::[FAIL] missing .gitignore warning: ${IGN_Q_LOG}"
+  exit 1
+fi
+if printf '%s' "${IGN_Q_LOG}" | grep -q 'secret_drop_1.ignored'; then
+  echo "::error::[FAIL] .gitignore warning leaked filename when debug_listing=false"
+  exit 1
+fi
+grep -q '| Ignored by .gitignore | 2 |' "${SUM_IGN_Q}"
+
+OUT_IGN_D="${CASE_IGN}/out_d.txt"
+: > "${OUT_IGN_D}"
+IGN_D_LOG="$(
+  cd "${CASE_IGN}/work"
+  env STAGE_DIR="${CASE_IGN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct DEBUG_LISTING=true STAGED_COUNT=8 STAGED_BYTES=100 \
+    GITHUB_OUTPUT="${OUT_IGN_D}" bash "${DELIVER_SH}" 2>&1
+)"
+if ! printf '%s' "${IGN_D_LOG}" | grep -q 'secret_drop_1.ignored'; then
+  echo "::error::[FAIL] debug_listing=true should list ignored file"
+  exit 1
+fi
+echo "[PASS] gitignore-drop-count-and-redaction"
+
+# --- 6. Leading-space filename preserved in rsync *deleting prefix parsing ---
+CASE_SPACE="$(setup_repo leadspace)"
+SPACE_NAME=" leading_space.md"
+printf 'space old\n' > "${CASE_SPACE}/work/inbox/gdrive/${SPACE_NAME}"
+git -C "${CASE_SPACE}/work" add -A
+git -C "${CASE_SPACE}/work" commit -q -m "add leading space file"
+git -C "${CASE_SPACE}/work" push -q origin main
+printf 'keep\n' > "${CASE_SPACE}/stage/keep.md"
+printf 'old a\n' > "${CASE_SPACE}/stage/a.md"
+printf 'old b\n' > "${CASE_SPACE}/stage/b.md"
+printf 'old zh\n' > "${CASE_SPACE}/stage/测试删除.md"
+
+OUT_SP_PREV="${CASE_SPACE}/out_prev.txt"
+SUM_SP_PREV="${CASE_SPACE}/sum_prev.md"
+: > "${OUT_SP_PREV}"; : > "${SUM_SP_PREV}"
+(
+  cd "${CASE_SPACE}/work"
+  env STAGE_DIR="${CASE_SPACE}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW IS_PRIVATE_REPO=true DEBUG_LISTING=true \
+    STAGED_COUNT=4 STAGED_BYTES=25 GITHUB_OUTPUT="${OUT_SP_PREV}" GITHUB_STEP_SUMMARY="${SUM_SP_PREV}" \
+    bash "${DELIVER_SH}"
+)
+SP_TOKEN="$(get_out "${OUT_SP_PREV}" delete_snapshot_token)"
+if ! grep -Fxq "${SPACE_NAME}" "${SUM_SP_PREV}"; then
+  echo "::error::[FAIL] leading space was stripped in preview summary:"
+  cat "${SUM_SP_PREV}"
+  exit 1
+fi
+SP_CNT="$(printf '%s' "${SP_TOKEN}" | cut -d':' -f2)"
+SP_HASH="$(printf '%s' "${SP_TOKEN}" | cut -d':' -f3)"
+(
+  cd "${CASE_SPACE}/work"
+  env STAGE_DIR="${CASE_SPACE}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${SP_CNT}" EXPECTED_DELETE_HASH="${SP_HASH}" \
+    STAGED_COUNT=4 STAGED_BYTES=25 bash "${DELIVER_SH}"
+)
+if [ -e "${CASE_SPACE}/work/inbox/gdrive/${SPACE_NAME}" ]; then
+  echo "::error::[FAIL] EXECUTE failed to delete leading-space file"
+  exit 1
+fi
+echo "[PASS] rsync-delete-preserves-leading-space"
+
+# --- 7. Branch safety: checked-out branch wins over GITHUB_REF_NAME; mismatch/detached/merge rejected ---
+CASE_BR="$(setup_repo branch)"
+git -C "${CASE_BR}/work" checkout -q -b feature/real
+cp -r "${CASE_BR}/work/inbox/gdrive/." "${CASE_BR}/stage/"
+printf 'feat\n' > "${CASE_BR}/stage/feat.md"
+OUT_BR="${CASE_BR}/out_br.txt"
+: > "${OUT_BR}"
+(
+  cd "${CASE_BR}/work"
+  env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct GITHUB_REF_NAME=main STAGED_COUNT=5 STAGED_BYTES=40 \
+    GITHUB_OUTPUT="${OUT_BR}" bash "${DELIVER_SH}"
+)
+if [ "$(get_out "${OUT_BR}" delivered_branch)" != "feature/real" ]; then
+  echo "::error::[FAIL] expected push to checked-out branch feature/real"
+  exit 1
+fi
+if [ "$(git --git-dir="${CASE_BR}/remote.git" rev-list --count main)" != "1" ]; then
+  echo "::error::[FAIL] push leaked onto main instead of checked-out feature/real"
+  exit 1
+fi
+if (
+  cd "${CASE_BR}/work"
+  env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct TARGET_BRANCH=main STAGED_COUNT=5 STAGED_BYTES=40 bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] mismatched target_branch should fail closed"
+  exit 1
+fi
+git -C "${CASE_BR}/work" checkout -q --detach HEAD
+if (
+  cd "${CASE_BR}/work"
+  env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] detached HEAD without target_branch should fail closed"
+  exit 1
+fi
+if (
+  cd "${CASE_BR}/work"
+  env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct TARGET_BRANCH=main STAGED_COUNT=5 STAGED_BYTES=40 bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] detached HEAD in direct mode should fail closed"
+  exit 1
+fi
+git -C "${CASE_BR}/work" checkout -q -b 123/merge
+if (
+  cd "${CASE_BR}/work"
+  env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] synthetic merge ref 123/merge should fail closed"
+  exit 1
+fi
+echo "[PASS] branch-safety-checked-out-mismatch-detached-merge"
+
+# --- 8. Permanent (non-race) push rejection fails immediately on attempt 1 without retrying ---
+CASE_PERM="$(setup_repo permfail)"
+PERM_BIN="${CASE_PERM}/perm_bin"
+PERM_COUNT="${CASE_PERM}/push_count"
+mkdir -p "${PERM_BIN}"
+printf '0\n' > "${PERM_COUNT}"
+cat > "${PERM_BIN}/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "push" ]; then
+  c="\$(cat "${PERM_COUNT}")"
+  c=\$((c + 1))
+  printf '%s\n' "\${c}" > "${PERM_COUNT}"
+  echo "remote: error: GH006: Protected branch update failed for refs/heads/main." >&2
+  exit 1
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "${PERM_BIN}/git"
+
+cp -r "${CASE_PERM}/work/inbox/gdrive/." "${CASE_PERM}/stage/"
+printf 'blocked\n' > "${CASE_PERM}/stage/blocked.md"
+if PERM_LOG="$(
+  cd "${CASE_PERM}/work"
+  env PATH="${PERM_BIN}:${PATH}" STAGE_DIR="${CASE_PERM}/stage" IS_ROOT_TARGET=false \
+    CLEAN_SUBDIR="inbox/gdrive" PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=45 \
+    bash "${DELIVER_SH}" 2>&1
+)"; then
+  echo "::error::[FAIL] permanent push rejection should fail"
+  exit 1
+fi
+if [ "$(cat "${PERM_COUNT}")" != "1" ]; then
+  echo "::error::[FAIL] permanent rejection retried $(cat "${PERM_COUNT}") times instead of failing on attempt 1"
+  exit 1
+fi
+if ! printf '%s' "${PERM_LOG}" | grep -q 'non-retryable' || ! printf '%s' "${PERM_LOG}" | grep -q 'GH006'; then
+  echo "::error::[FAIL] permanent rejection did not surface original stderr: ${PERM_LOG}"
+  exit 1
+fi
+echo "[PASS] direct-push-permanent-error-no-retry"
+
+# --- 9. HTTPS GITHUB_TOKEN uses ephemeral GIT_ASKPASS (never .git/config or argv) ---
+CASE_AUTH="$(setup_repo auth)"
+AUTH_BIN="${CASE_AUTH}/auth_bin"
+AUTH_LOG="${CASE_AUTH}/auth_args.txt"
+AUTH_USER="${CASE_AUTH}/ask_user.txt"
+AUTH_PASS="${CASE_AUTH}/ask_pass.txt"
+AUTH_ASKPATH="${CASE_AUTH}/ask_path.txt"
+mkdir -p "${AUTH_BIN}"
+FAKE_PAT="stub_pat_value_for_askpass_test"
+cat > "${AUTH_BIN}/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "remote" ] && [ "\${2:-}" = "get-url" ]; then
+  echo "https://github.com/example/private-repo.git"
+  exit 0
+fi
+if [ "\${1:-}" = "-c" ]; then
+  printf '%s\n' "\$*" >> "${AUTH_LOG}"
+  if [ -n "\${GIT_ASKPASS:-}" ]; then
+    printf '%s\n' "\${GIT_ASKPASS}" > "${AUTH_ASKPATH}"
+    "\${GIT_ASKPASS}" "Username for 'https://github.com': " > "${AUTH_USER}"
+    "\${GIT_ASKPASS}" "Password for 'https://github.com': " > "${AUTH_PASS}"
+  fi
+  exit 0
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "${AUTH_BIN}/git"
+
+cp -r "${CASE_AUTH}/work/inbox/gdrive/." "${CASE_AUTH}/stage/"
+printf 'auth file\n' > "${CASE_AUTH}/stage/auth_test.md"
+(
+  cd "${CASE_AUTH}/work"
+  env PATH="${AUTH_BIN}:${PATH}" GITHUB_TOKEN="${FAKE_PAT}" \
+    STAGE_DIR="${CASE_AUTH}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=45 bash "${DELIVER_SH}" >/dev/null 2>&1
+)
+if grep -q "${FAKE_PAT}" "${AUTH_LOG}" || grep -q "${FAKE_PAT}" "${CASE_AUTH}/work/.git/config"; then
+  echo "::error::[FAIL] GITHUB_TOKEN leaked into git argv or .git/config"
+  exit 1
+fi
+if [ "$(cat "${AUTH_USER}")" != "x-access-token" ] || [ "$(cat "${AUTH_PASS}")" != "${FAKE_PAT}" ]; then
+  echo "::error::[FAIL] GIT_ASKPASS returned unexpected credentials"
+  exit 1
+fi
+if ! grep -q 'http.https://github.com/.extraheader=' "${AUTH_LOG}"; then
+  echo "::error::[FAIL] expected extraheader reset flag for HTTPS token auth"
+  exit 1
+fi
+if [ -e "$(cat "${AUTH_ASKPATH}")" ]; then
+  echo "::error::[FAIL] ephemeral GIT_ASKPASS file was not cleaned up"
+  exit 1
+fi
+echo "[PASS] https-github-token-ephemeral-askpass-no-leak"
+
 echo "All deliver.sh end-to-end tests passed."

@@ -43,7 +43,7 @@ run_validate INPUT_TARGET_SUBDIR="   " VAR_TARGET_SUBDIR="notes/in" >/dev/null
 grep -q '^clean_subdir=notes/in$' "${TMP_DIR}/out.txt"
 grep -q '^unzip_archives=true$' "${TMP_DIR}/out.txt"
 grep -q '^export_google_docs=false$' "${TMP_DIR}/out.txt"
-grep -q '^google_docs_export_formats=md,docx,xlsx,pptx,pdf$' "${TMP_DIR}/out.txt"
+grep -q '^google_docs_export_formats=md,csv,pptx,pdf$' "${TMP_DIR}/out.txt"
 echo "[PASS] whitespace-target-subdir-fallback-to-var"
 
 run_validate INPUT_TARGET_SUBDIR="   " VAR_TARGET_SUBDIR="  " >/dev/null
@@ -95,5 +95,14 @@ assert_fail "invalid-export-format" "Invalid google_docs_export_formats" RAW_EXP
 assert_fail "invalid-exempt-sha256" "Invalid exempt_github_token_sha256" RAW_EXEMPT_GH_SHA256="not-a-hash"
 assert_fail "invalid-exempt-trailing-comma" "trailing comma" \
   RAW_EXEMPT_GH_SHA256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef,"
+
+# 8. target_branch validation
+run_validate RAW_TARGET_BRANCH="release/v1.0" >/dev/null
+grep -q '^target_branch=release/v1.0$' "${TMP_DIR}/out.txt"
+echo "[PASS] valid-target-branch"
+
+assert_fail "invalid-target-branch-merge" "Invalid target_branch" RAW_TARGET_BRANCH="123/merge"
+assert_fail "invalid-target-branch-dash" "Invalid target_branch" RAW_TARGET_BRANCH="-main"
+assert_fail "invalid-target-branch-dotdot" "Invalid target_branch" RAW_TARGET_BRANCH="a..b"
 
 echo "All validate.sh tests passed."

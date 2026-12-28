@@ -11,6 +11,23 @@ PINNED_SHA256="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
 
+on_err() {
+  local rc=$?
+  echo "::error::test_pull.sh failed at line ${BASH_LINENO[0]}: ${BASH_COMMAND} (rc=${rc})" >&2
+  if [ -n "${LAST_OUT:-}" ]; then
+    echo "--- LAST_OUT ---" >&2
+    printf '%s\n' "${LAST_OUT}" >&2
+  fi
+  if [ -n "${LAST_LOG:-}" ] && [ -f "${LAST_LOG}" ]; then
+    echo "--- ${LAST_LOG} ---" >&2
+    cat "${LAST_LOG}" >&2
+  fi
+  exit "${rc}"
+}
+trap on_err ERR
+LAST_OUT=""
+LAST_LOG=""
+
 FAKE_BIN="${TMP_ROOT}/bin"
 mkdir -p "${FAKE_BIN}"
 
@@ -120,7 +137,13 @@ assert_creds_cleaned() {
 }
 
 # 1. export_google_docs=false passes --drive-skip-gdocs and cleans credentials
-OUT1="$(run_pull "skip_gdocs" EXPORT_GOOGLE_DOCS=false FAKE_SIZE_JSON='{"count":2,"bytes":128}' 2>&1)"
+LAST_LOG="${TMP_ROOT}/skip_gdocs/rclone.log"
+if ! LAST_OUT="$(run_pull "skip_gdocs" EXPORT_GOOGLE_DOCS=false FAKE_SIZE_JSON='{"count":2,"bytes":128}' 2>&1)"; then
+  echo "::error::[FAIL] skip_gdocs exited non-zero:" >&2
+  printf '%s\n' "${LAST_OUT}" >&2
+  exit 1
+fi
+OUT1="${LAST_OUT}"
 grep -q '^size .*--drive-skip-gdocs' "${TMP_ROOT}/skip_gdocs/rclone.log"
 if grep -q -- '--drive-export-formats' "${TMP_ROOT}/skip_gdocs/rclone.log"; then
   echo "::error::[FAIL] skip_gdocs unexpectedly passed --drive-export-formats"

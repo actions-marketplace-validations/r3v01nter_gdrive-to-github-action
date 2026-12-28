@@ -267,6 +267,60 @@ class GuardrailsTestSuite(unittest.TestCase):
         with self.assertRaisesRegex(guardrails.GuardrailError, "exceeded ceiling"):
             self._run_case(setup, max_unzip_total=100000)
 
+    def test_corrupt_zip_blocked_with_guardrail_error(self):
+        def setup(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "corrupt.zip").write_text("not a real zip archive", encoding="utf-8")
+
+        with self.assertRaisesRegex(guardrails.GuardrailError, "invalid/corrupt zip archive"):
+            self._run_case(setup)
+
+    def test_encrypted_zip_blocked_with_guardrail_error(self):
+        import struct
+        import zlib
+
+        filename_bytes = b"secret.md"
+        payload = b"# hidden"
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        enc_flag = 0x1
+        local_hdr = struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50, 20, enc_flag, 0, 0, 0, crc, len(payload), len(payload), len(filename_bytes), 0,
+        )
+        cd_offset = len(local_hdr) + len(filename_bytes) + len(payload)
+        cd_hdr = struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50, 20, 20, enc_flag, 0, 0, 0, crc, len(payload), len(payload),
+            len(filename_bytes), 0, 0, 0, 0, 0, 0,
+        )
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054B50, 0, 0, 1, 1, len(cd_hdr) + len(filename_bytes), cd_offset, 0,
+        )
+        encrypted_zip = local_hdr + filename_bytes + payload + cd_hdr + filename_bytes + eocd
+
+        def setup_flag(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "encrypted.zip").write_bytes(encrypted_zip)
+
+        with self.assertRaisesRegex(guardrails.GuardrailError, "encrypted"):
+            self._run_case(setup_flag)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            target_dir = td_path / "repo"
+            raw_dir.mkdir()
+            target_dir.mkdir()
+            with zipfile.ZipFile(raw_dir / "pw.zip", "w") as zf:
+                zf.writestr("locked.md", "hidden")
+            with mock.patch.object(
+                zipfile.ZipFile,
+                "open",
+                side_effect=RuntimeError("File 'locked.md' is encrypted, password required for extraction"),
+            ):
+                with self.assertRaisesRegex(guardrails.GuardrailError, "encrypted"):
+                    guardrails.run_guardrails(raw_dir, stage_dir, target_dir)
+
     def test_secret_content_rules_and_no_echo(self):
         def setup(raw: pathlib.Path, target: pathlib.Path):
             (raw / "a.txt").write_text(FAKE_PRIV, encoding="utf-8")

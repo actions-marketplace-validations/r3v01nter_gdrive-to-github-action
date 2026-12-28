@@ -342,93 +342,115 @@ def safe_extract_zip(
     stage_resolved = stage_root.resolve()
     skipped_nested = 0
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            decoded_name = decode_zip_name(info)
-            if "\x00" in decoded_name:
-                raise GuardrailError(
-                    f"Blocked unsafe zip entry containing NUL byte: {zip_path.name}"
-                )
-            if decoded_name.startswith("/") or re.match(r"^[A-Za-z]:", decoded_name):
-                raise GuardrailError(
-                    f"Blocked unsafe zip path traversal: {zip_path.name} -> {decoded_name}"
-                )
-            member_path = PurePosixPath(decoded_name)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                raise GuardrailError(
-                    f"Blocked unsafe zip path traversal: {zip_path.name} -> {decoded_name}"
-                )
-            if not member_path.parts or member_path == PurePosixPath("."):
-                raise GuardrailError(
-                    f"Blocked empty/invalid zip member path in {zip_path.name}"
-                )
-            if stat.S_ISLNK(info.external_attr >> 16):
-                raise GuardrailError(
-                    f"Blocked symlink entry inside zip: {zip_path.name} -> {decoded_name}"
-                )
-            if _has_protected_part(member_path.parts):
-                raise GuardrailError(
-                    f"Blocked protected directory inside zip: {zip_path.name} -> {decoded_name}"
-                )
-            if member_path.suffix.lower() == ".zip":
-                if skip_nested_zips:
-                    skipped_nested += 1
-                    print(
-                        f"::warning::Skipped nested zip archive inside {zip_path.name} (skip_nested_zips=true)."
-                    )
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
                     continue
-                raise GuardrailError(
-                    f"Blocked nested zip archive inside zip: {zip_path.name} -> {decoded_name}"
+                decoded_name = decode_zip_name(info)
+                if "\x00" in decoded_name:
+                    raise GuardrailError(
+                        f"Blocked unsafe zip entry containing NUL byte: {zip_path.name}"
+                    )
+                if decoded_name.startswith("/") or re.match(r"^[A-Za-z]:", decoded_name):
+                    raise GuardrailError(
+                        f"Blocked unsafe zip path traversal: {zip_path.name} -> {decoded_name}"
+                    )
+                member_path = PurePosixPath(decoded_name)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    raise GuardrailError(
+                        f"Blocked unsafe zip path traversal: {zip_path.name} -> {decoded_name}"
+                    )
+                if not member_path.parts or member_path == PurePosixPath("."):
+                    raise GuardrailError(
+                        f"Blocked empty/invalid zip member path in {zip_path.name}"
+                    )
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise GuardrailError(
+                        f"Blocked symlink entry inside zip: {zip_path.name} -> {decoded_name}"
+                    )
+                if _has_protected_part(member_path.parts):
+                    raise GuardrailError(
+                        f"Blocked protected directory inside zip: {zip_path.name} -> {decoded_name}"
+                    )
+                if info.flag_bits & 0x1:
+                    raise GuardrailError(
+                        f"Blocked encrypted/password-protected zip archive: {zip_path.name} -> {decoded_name}"
+                    )
+                if member_path.suffix.lower() == ".zip":
+                    if skip_nested_zips:
+                        skipped_nested += 1
+                        print(
+                            f"::warning::Skipped nested zip archive inside {zip_path.name} (skip_nested_zips=true)."
+                        )
+                        continue
+                    raise GuardrailError(
+                        f"Blocked nested zip archive inside zip: {zip_path.name} -> {decoded_name}"
+                    )
+                if info.file_size > max_single_bytes:
+                    raise GuardrailError(
+                        f"Blocked oversized file inside zip (>limit): {decoded_name} ({info.file_size} B)"
+                    )
+
+                target = (dest_dir / Path(*member_path.parts)).resolve()
+                if dest_resolved not in target.parents and target != dest_resolved:
+                    raise GuardrailError(f"Blocked zip target escape: {decoded_name}")
+                # Compute logical path before touching disk so case-insensitive filesystems
+                # still report [CASE_COLLISION] instead of resolving to the prior entry's casing.
+                dest_rel = dest_resolved.relative_to(stage_resolved)
+                rel_posix = (
+                    member_path.as_posix()
+                    if dest_rel == Path(".")
+                    else (PurePosixPath(dest_rel.as_posix()) / member_path).as_posix()
                 )
-            if info.file_size > max_single_bytes:
-                raise GuardrailError(
-                    f"Blocked oversized file inside zip (>limit): {decoded_name} ({info.file_size} B)"
+                _ensure_parent_dirs(target, stage_resolved, rel_posix)
+                _register_staged_path(
+                    rel_posix,
+                    f"zip:{zip_path.name}:{decoded_name}",
+                    staged_exact,
+                    staged_lower,
+                    target,
                 )
 
-            target = (dest_dir / Path(*member_path.parts)).resolve()
-            if dest_resolved not in target.parents and target != dest_resolved:
-                raise GuardrailError(f"Blocked zip target escape: {decoded_name}")
-            # Compute logical path before touching disk so case-insensitive filesystems
-            # still report [CASE_COLLISION] instead of resolving to the prior entry's casing.
-            dest_rel = dest_resolved.relative_to(stage_resolved)
-            rel_posix = (
-                member_path.as_posix()
-                if dest_rel == Path(".")
-                else (PurePosixPath(dest_rel.as_posix()) / member_path).as_posix()
-            )
-            _ensure_parent_dirs(target, stage_resolved, rel_posix)
-            _register_staged_path(
-                rel_posix,
-                f"zip:{zip_path.name}:{decoded_name}",
-                staged_exact,
-                staged_lower,
-                target,
-            )
-
-            written = 0
-            try:
-                with zf.open(info, "r") as src, open(target, "wb") as dst:
-                    while True:
-                        buf = src.read(STREAM_CHUNK)
-                        if not buf:
-                            break
-                        written += len(buf)
-                        extracted_total += len(buf)
-                        if written > max_single_bytes:
-                            raise GuardrailError(
-                                f"Blocked oversized streamed zip entry: {decoded_name}"
-                            )
-                        if extracted_total > max_unzip_total:
-                            raise GuardrailError(
-                                "Blocked zip extraction: total uncompressed bytes exceeded ceiling."
-                            )
-                        dst.write(buf)
-            except Exception:
-                if target.exists():
-                    target.unlink()
-                raise
+                written = 0
+                try:
+                    with zf.open(info, "r") as src, open(target, "wb") as dst:
+                        while True:
+                            buf = src.read(STREAM_CHUNK)
+                            if not buf:
+                                break
+                            written += len(buf)
+                            extracted_total += len(buf)
+                            if written > max_single_bytes:
+                                raise GuardrailError(
+                                    f"Blocked oversized streamed zip entry: {decoded_name}"
+                                )
+                            if extracted_total > max_unzip_total:
+                                raise GuardrailError(
+                                    "Blocked zip extraction: total uncompressed bytes exceeded ceiling."
+                                )
+                            dst.write(buf)
+                except GuardrailError:
+                    if target.exists():
+                        target.unlink()
+                    raise
+                except RuntimeError as exc:
+                    if target.exists():
+                        target.unlink()
+                    err_lower = str(exc).lower()
+                    if "encrypted" in err_lower or "password" in err_lower:
+                        raise GuardrailError(
+                            f"Blocked encrypted/password-protected zip archive: {zip_path.name} -> {decoded_name}"
+                        ) from exc
+                    raise
+                except Exception:
+                    if target.exists():
+                        target.unlink()
+                    raise
+    except zipfile.BadZipFile as exc:
+        raise GuardrailError(
+            f"Blocked invalid/corrupt zip archive: {zip_path.name}"
+        ) from exc
 
     return extracted_total, skipped_nested
 

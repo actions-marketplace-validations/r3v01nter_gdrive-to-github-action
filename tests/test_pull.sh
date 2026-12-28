@@ -92,7 +92,11 @@ if [ -n "${FAKE_RCLONE_LOG:-}" ]; then
   printf '%s\n' "$*" >> "${FAKE_RCLONE_LOG}"
 fi
 if [ "${sub}" = "size" ]; then
-  printf '%s\n' "${FAKE_SIZE_JSON:-{\"count\":1,\"bytes\":10}}"
+  if [ -n "${FAKE_SIZE_JSON:-}" ]; then
+    printf '%s\n' "${FAKE_SIZE_JSON}"
+  else
+    printf '{"count":1,"bytes":10}\n'
+  fi
   exit 0
 fi
 if [ "${sub}" = "copy" ]; then

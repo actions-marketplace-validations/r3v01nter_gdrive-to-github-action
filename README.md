@@ -1,8 +1,18 @@
 # Google Drive to GitHub Sync
 
+[![CI](https://github.com/r3v01nter/Gdrive-to-Github-Action/actions/workflows/ci.yml/badge.svg)](https://github.com/r3v01nter/Gdrive-to-Github-Action/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 Pull files, `.zip` bundles, and native Google Docs from a Google Drive folder into any GitHub repository with SHA256-pinned `rclone`, hardened archive extraction, secret scanning, two-phase snapshot deletion, and optional Pull Request delivery.
 
-Zero lock-in to any single editor, automation tool, or AI agent: if it can place files, `.zip` archives, or Google Docs into a Drive folder, this Action syncs them safely.
+```mermaid
+flowchart LR
+    U["Upstream\n(AI Agents / Mobile / Automation)"] --> D["Google Drive Folder\n(drive.readonly)"]
+    D --> P["Pinned rclone v1.76.1\n(SHA-256 + Size Ceiling)"]
+    P --> G["Guardrails Firewall\n(Unzip / Secrets / Case)"]
+    G --> R["Deliver Gate\n(Snapshot Delete / rsync)"]
+    R --> GH["GitHub Repo\n(Direct or PR)"]
+```
 
 ## Quick Start (Composite Action)
 
@@ -22,13 +32,13 @@ Add this step to any workflow after checking out your repository:
     push_mode: pr
 ```
 
-Need a copy-paste workflow or a one-call wrapper for manual mobile runs? See [examples/caller-action.yml](./examples/caller-action.yml) and [examples/caller-reusable.yml](./examples/caller-reusable.yml) (backed by [.github/workflows/sync-reusable.yml](./.github/workflows/sync-reusable.yml)).
+Need a full workflow or a one-call wrapper for manual mobile runs? See [examples/caller-action.yml](./examples/caller-action.yml) and [examples/caller-reusable.yml](./examples/caller-reusable.yml) (backed by [.github/workflows/sync-reusable.yml](./.github/workflows/sync-reusable.yml)).
 
 ## Setup Requirements
 
-1. Create a Google Cloud Service Account key (JSON) and store it as repository secret `GDRIVE_SA_JSON`.
-2. Share only your dedicated Google Drive source folder with that Service Account's `client_email` as **Viewer** (`drive.readonly`).
-3. Store the folder's ID from its URL as repository secret `GDRIVE_FOLDER_ID`.
+1. Create a Google Cloud Service Account JSON key and store it as secret `GDRIVE_SA_JSON`.
+2. Share only your dedicated source folder with the Service Account `client_email` as **Viewer** (`drive.readonly`).
+3. Store the folder ID from its URL as secret `GDRIVE_FOLDER_ID`.
 4. Grant workflow permissions: `contents: write` (and `pull-requests: write` when `push_mode: pr`).
 
 ## Inputs
@@ -41,7 +51,7 @@ Need a copy-paste workflow or a one-call wrapper for manual mobile runs? See [ex
 | `unzip_archives` | `"true"` | Safely extract `.zip` files and skip raw `.zip` archives. |
 | `export_google_docs` | `"false"` | Export native Google Docs/Sheets/Slides instead of skipping them. |
 | `google_docs_export_formats` | `"md,docx,xlsx,pptx,pdf"` | Ordered export formats for `rclone --drive-export-formats` (Docs default to `.md`). |
-| `push_mode` | `"direct"` | `direct` (rebase & push current ref) or `pr` (create branch & open PR). |
+| `push_mode` | `"direct"` | `direct` (rebase & push with retry) or `pr` (create branch & open PR). |
 | `commit_message` | `""` | Custom commit message (defaults to timestamped `chore(sync)`). |
 | `debug_listing` | `"false"` | Print filenames in logs and public mirror-delete preview summaries. |
 | `skip_nested_zips` | `"false"` | Warn and skip nested `.zip` archives instead of failing. |
@@ -50,6 +60,8 @@ Need a copy-paste workflow or a one-call wrapper for manual mobile runs? See [ex
 | `max_age` | `""` | Optional `rclone --max-age` filter (e.g. `24h`, `7d`); incompatible with `mirror_delete`. |
 | `exempt_github_token_sha256` | `""` | Comma-separated 64-hex SHA-256 allowlist for synthetic `GITHUB_TOKEN` test fixtures. |
 | `github_token` | `${{ github.token }}` | Token scoped strictly to opening the PR in `push_mode: pr`. |
+
+> **Usage boundaries:** When calling this Composite Action directly, pass `target_subdir: ${{ vars.TARGET_SUBDIR }}` explicitly if you want repo-variable fallback (`sync-reusable.yml` reads `vars.TARGET_SUBDIR` automatically). When `target_subdir` is `.` or `ROOT`, `git add -A -- "."` stages the entire working tree—ensure earlier steps leave no unignored temporary artifacts behind.
 
 ## Outputs
 
@@ -73,19 +85,19 @@ Need a copy-paste workflow or a one-call wrapper for manual mobile runs? See [ex
 
 ## Security Guardrails
 
-- **Pinned toolchain**: installs `rclone v1.76.1` (`linux-amd64`) verified by SHA-256 into `RUNNER_TEMP`; external Actions pinned by full commit SHA; `drive.readonly` scope.
+- **Pinned toolchain**: `rclone v1.76.1` (`linux-amd64`) verified by SHA-256 inside `RUNNER_TEMP`; external Actions pinned by full commit SHA; `drive.readonly` scope.
 - **Double size ceilings**: pre-download and post-download checks enforce 5,000 files / 1 GiB (warnings at 3,000 files / 600 MiB).
-- **Hardened ZIP extraction**: CP437→GBK Chinese filename support, path traversal / drive-letter / symlink / `.git` / `.github` blocks, collision rejection (loose-vs-ZIP, ZIP-vs-ZIP, duplicate entries, file-vs-dir), and 64 KiB streaming limits (95 MiB per file / 500 MiB total).
-- **Secret & collision scanning**: targeted credential filename regexes (allowing `.env.example`, `token_budget.md`), UTF-16/UTF-8 detection, PE-header binary check (plain text starting with `MZ` is still scanned), single-NUL polyglot defense, 1 MiB overlapping chunk scan across 9 secret classes, Windows case-collision detection (internal and against existing repo files), streaming SHA-256 allowlisting, and zero secret echo.
-- **Secret isolation & cleanup**: Drive credentials are scoped only to `validate` and `pull` steps (`0600`, removed on `pull` exit and in `always()`); `github_token` is scoped only to the PR creation step.
+- **Hardened ZIP extraction**: CP437→GBK Chinese filenames, path traversal / drive-letter / symlink / `.git` / `.github` blocks, collision rejection (loose-vs-ZIP, ZIP-vs-ZIP, duplicates, file-vs-dir), and 64 KiB streaming limits (95 MiB per file / 500 MiB total).
+- **Secret & collision scanning**: targeted credential filename regexes (allowing `.env.example`, `token_budget.md`), UTF-16/UTF-8 detection, structural PE (`MZ`+`PE\0\0`) and ID3v2 checks, single-NUL polyglot defense, 1 MiB overlapping chunk scan across 9 secret classes, Windows case-collision detection (pruning `.git`), streaming SHA-256 allowlisting, and zero secret echo.
+- **Secret isolation & cleanup**: Drive credentials are scoped only to `validate` and `pull` steps (`0600`, removed on `pull` exit and in `always()`); `github_token` is scoped only to PR creation.
 
 ## Upstream Compatibility
 
-| Source Pattern | How It Flows In |
+| Input Track | Compatible Ecosystem |
 | :--- | :--- |
-| Loose files & `.zip` bundles | Any manual upload, automation (n8n/Zapier/Apps Script), or Drive-connected AI agent writes directly to the folder. |
-| Native Google Docs / Sheets / Slides | Set `export_google_docs: true`; default `md,docx,xlsx,pptx,pdf` exports Docs to Git-diffable Markdown. |
-| Unattended / sandboxed agents | Agents never need GitHub write tokens; this Action acts as the security gate before anything enters your repo. |
+| Loose files & `.zip` bundles | Claude, Grok, Manus, Meta Muse, Mistral Vibe, Google Drive MCP, n8n/Zapier, or manual mobile uploads writing to the Drive folder. |
+| Native Google Docs → Markdown | Gemini, ChatGPT, or Google Workspace Docs/Sheets/Slides (Git-diffable `.md` for docs, wikis, static sites, and writing repos via `export_google_docs: true`). |
+| Zero-token firewall | Cloud agents never need GitHub write credentials; this Action gates everything before commit. |
 
 ## Architecture & Development
 
@@ -93,14 +105,13 @@ Need a copy-paste workflow or a one-call wrapper for manual mobile runs? See [ex
 - `src/validate.sh` — input validation, path normalization, and mutual-exclusion rules.
 - `src/pull.sh` — pinned `rclone` install, pre-download ceiling check, and read-only pull.
 - `src/guardrails.py` — safe ZIP extraction and all security/size/case/secret guardrails.
-- `src/deliver.sh` — two-phase snapshot delete, `rsync`, Git commit/push, Step Summary, and PR creation.
-
-Run tests locally (requires Linux/macOS or bash with `rsync` for `test_deliver.sh`):
+- `src/deliver.sh` — two-phase snapshot delete, `rsync`, concurrent-safe Git delivery, Step Summary, and PR creation.
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 bash tests/test_validate.sh
+bash tests/test_pull.sh
 bash tests/test_deliver.sh
 ```
 
-See [SECURITY.md](./SECURITY.md) for reporting vulnerabilities and credential rotation guidance. Licensed under [MIT](./LICENSE).
+See [SECURITY.md](./SECURITY.md) for vulnerability reporting and credential rotation. Licensed under [MIT](./LICENSE).

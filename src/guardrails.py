@@ -90,9 +90,9 @@ SECRET_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Known binary container/executable signatures. Note: DOS "MZ" is verified via
-# PE header (e_lfanew -> "PE\x00\x00") rather than a bare 2-byte prefix so plain
-# text files starting with "MZ" are still scanned for secrets.
+# Known binary container/executable signatures. Note: DOS "MZ" (PE header) and
+# "ID3" (ID3v2 version + synchsafe size) are validated structurally below so
+# plain text files starting with "MZ" or "ID3" are still scanned for secrets.
 BINARY_MAGICS: Tuple[bytes, ...] = (
     b"\x89PNG\r\n\x1a\n",
     b"\xff\xd8\xff",
@@ -108,7 +108,6 @@ BINARY_MAGICS: Tuple[bytes, ...] = (
     b"\x00asm",
     b"RIFF",
     b"OggS",
-    b"ID3",
     b"SQLite format 3",
 )
 
@@ -169,10 +168,23 @@ def is_pe_executable(head: bytes) -> bool:
     return 64 <= e_lfanew and e_lfanew + 4 <= len(head) and head[e_lfanew : e_lfanew + 4] == b"PE\x00\x00"
 
 
+def is_id3v2_audio(head: bytes) -> bool:
+    """Return True only for genuine ID3v2 headers (version 2/3/4, synchsafe size)."""
+    return (
+        len(head) >= 10
+        and head[:3] == b"ID3"
+        and head[3] in (2, 3, 4)
+        and head[4] == 0
+        and all(b < 0x80 for b in head[6:10])
+    )
+
+
 def is_known_binary_header(head: bytes) -> bool:
     if head.startswith(BINARY_MAGICS):
         return True
     if is_pe_executable(head):
+        return True
+    if is_id3v2_audio(head):
         return True
     if len(head) >= 8 and head[4:8] == b"ftyp":
         return True
@@ -497,10 +509,17 @@ def run_guardrails(
 
     existing_lower: dict[str, str] = {}
     if target_root.exists():
-        for ep in target_root.rglob("*"):
-            if ep.is_file() and ".git" not in ep.parts:
-                erel = ep.relative_to(target_root).as_posix()
-                existing_lower[erel.lower()] = erel
+        target_root_resolved = target_root.resolve()
+        for dirpath, dirnames, filenames in os.walk(target_root_resolved):
+            dir_p = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames if d != ".git" and not (dir_p / d).is_symlink()
+            ]
+            for fname in filenames:
+                ep = dir_p / fname
+                if ep.is_file():
+                    erel = ep.relative_to(target_root_resolved).as_posix()
+                    existing_lower[erel.lower()] = erel
 
     for fp in staged_files:
         rel_path = fp.relative_to(stage_resolved)

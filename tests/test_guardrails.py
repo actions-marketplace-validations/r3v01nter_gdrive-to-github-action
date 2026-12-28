@@ -328,6 +328,57 @@ class GuardrailsTestSuite(unittest.TestCase):
         self.assertFalse(guardrails.is_pe_executable(b"MZ plain text header"))
         self.assertEqual(guardrails.detect_text_encoding(b"MZ plain text header"), "utf-8")
 
+    def test_id3_plaintext_scanned_while_valid_id3v2_skipped(self):
+        def setup_id3_text(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "id3_notes.txt").write_text("ID3_TOKEN=" + FAKE_GH + "\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:GITHUB_TOKEN"):
+            self._run_case(setup_id3_text)
+
+        valid_id3 = b"ID3\x03\x00\x00\x00\x00\x00\x21"
+        bad_version = b"ID3\x05\x00\x00\x00\x00\x00\x21"
+        bad_revision = b"ID3\x03\x01\x00\x00\x00\x00\x21"
+        bad_synchsafe = b"ID3\x03\x00\x00\x80\x00\x00\x00"
+        self.assertTrue(guardrails.is_id3v2_audio(valid_id3))
+        self.assertIsNone(guardrails.detect_text_encoding(valid_id3))
+        self.assertFalse(guardrails.is_id3v2_audio(b"ID3 plain text"))
+        self.assertEqual(guardrails.detect_text_encoding(b"ID3 plain text"), "utf-8")
+        self.assertFalse(guardrails.is_id3v2_audio(bad_version))
+        self.assertFalse(guardrails.is_id3v2_audio(bad_revision))
+        self.assertFalse(guardrails.is_id3v2_audio(bad_synchsafe))
+
+    def test_root_scan_prunes_git_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            target_dir = td_path / "repo"
+            raw_dir.mkdir()
+            (target_dir / ".git" / "objects" / "aa").mkdir(parents=True)
+            (target_dir / ".git" / "objects" / "aa" / "bbcc").write_bytes(b"obj")
+            (target_dir / "README.md").write_text("# Root", encoding="utf-8")
+            (raw_dir / "note.md").write_text("# Incoming", encoding="utf-8")
+
+            visited_dirs: list[str] = []
+            real_walk = os.walk
+
+            def spy_walk(top, *args, **kwargs):
+                for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+                    visited_dirs.append(dirpath)
+                    yield dirpath, dirnames, filenames
+
+            with mock.patch.object(guardrails.os, "walk", side_effect=spy_walk):
+                res = guardrails.run_guardrails(raw_dir, stage_dir, target_dir)
+
+            self.assertEqual(res.staged_count, 1)
+            for d in visited_dirs:
+                self.assertNotIn(".git", pathlib.Path(d).parts)
+
+            # Regular root files are still scanned for Windows case collisions.
+            (raw_dir / "readme.md").write_text("collision", encoding="utf-8")
+            with self.assertRaisesRegex(guardrails.GuardrailError, "CASE_COLLISION_WITH_REPO"):
+                guardrails.run_guardrails(raw_dir, stage_dir, target_dir)
+
     def test_post_download_raw_bytes_ceiling(self):
         def setup(raw: pathlib.Path, target: pathlib.Path):
             (raw / "big.txt").write_bytes(b"A" * 2048)

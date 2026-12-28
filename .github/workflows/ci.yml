@@ -136,6 +136,10 @@ jobs:
         shell: bash
         run: bash tests/test_validate.sh
 
+      - name: Run pull.sh offline tests
+        shell: bash
+        run: bash tests/test_pull.sh
+
       - name: Run deliver.sh end-to-end tests
         shell: bash
         run: bash tests/test_deliver.sh

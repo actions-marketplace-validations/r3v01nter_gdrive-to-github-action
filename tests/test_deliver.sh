@@ -243,6 +243,117 @@ if [ ! -f "${CASE_DIRECT}/work/concurrent.md" ] || [ ! -f "${CASE_DIRECT}/work/i
 fi
 echo "[PASS] direct-push-rebase-over-remote-commit"
 
+# --- 3b. Deterministic concurrent push retry (non-FF on attempt 1 -> rebase -> succeeds on attempt 2) ---
+CASE_RACE="$(setup_repo race)"
+RACE_CLONE="${CASE_RACE}/other"
+REAL_GIT="$(command -v git)"
+RACE_BIN="${CASE_RACE}/race_bin"
+RACE_MARKER="${CASE_RACE}/race_fired"
+RACE_PUSH_COUNT="${CASE_RACE}/push_count"
+mkdir -p "${RACE_BIN}"
+printf '0\n' > "${RACE_PUSH_COUNT}"
+
+git clone "${CASE_RACE}/remote.git" "${RACE_CLONE}" >/dev/null 2>&1
+git -C "${RACE_CLONE}" config user.name "racer"
+git -C "${RACE_CLONE}" config user.email "racer@example.com"
+
+cat > "${RACE_BIN}/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "push" ]; then
+  count="\$(cat "${RACE_PUSH_COUNT}")"
+  count=\$((count + 1))
+  printf '%s\n' "\${count}" > "${RACE_PUSH_COUNT}"
+  if [ ! -f "${RACE_MARKER}" ]; then
+    : > "${RACE_MARKER}"
+    printf 'concurrent race edit\n' > "${RACE_CLONE}/race_remote.md"
+    "${REAL_GIT}" -C "${RACE_CLONE}" add race_remote.md
+    "${REAL_GIT}" -C "${RACE_CLONE}" commit -q -m "concurrent commit during push window"
+    "${REAL_GIT}" -C "${RACE_CLONE}" push -q origin main
+  fi
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "${RACE_BIN}/git"
+
+cp -r "${CASE_RACE}/work/inbox/gdrive/." "${CASE_RACE}/stage/"
+printf 'local race edit\n' > "${CASE_RACE}/stage/local_race.md"
+OUT_RACE="${CASE_RACE}/out_race.txt"
+: > "${OUT_RACE}"
+RACE_LOG="$(
+  cd "${CASE_RACE}/work"
+  env PATH="${RACE_BIN}:${PATH}" STAGE_DIR="${CASE_RACE}/stage" IS_ROOT_TARGET=false \
+    CLEAN_SUBDIR="inbox/gdrive" PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=42 \
+    GITHUB_REF_NAME=main GITHUB_OUTPUT="${OUT_RACE}" bash "${DELIVER_SH}" 2>&1
+)"
+if [ "$(cat "${RACE_PUSH_COUNT}")" != "2" ]; then
+  echo "::error::[FAIL] expected 2 push attempts during race retry, got $(cat "${RACE_PUSH_COUNT}"): ${RACE_LOG}"
+  exit 1
+fi
+if [ "$(get_out "${OUT_RACE}" has_changes)" != "true" ]; then
+  echo "::error::[FAIL] race retry did not emit has_changes=true"
+  exit 1
+fi
+if ! git --git-dir="${CASE_RACE}/remote.git" show main:race_remote.md >/dev/null 2>&1 || \
+   ! git --git-dir="${CASE_RACE}/remote.git" show main:inbox/gdrive/local_race.md >/dev/null 2>&1; then
+  echo "::error::[FAIL] race retry did not preserve both concurrent commits on remote"
+  exit 1
+fi
+echo "[PASS] direct-push-retries-and-recovers-from-concurrent-push"
+
+# --- 3c. Real merge conflict fails closed immediately (no push retry, rebase aborted) ---
+CASE_CONFLICT="$(setup_repo conflict)"
+CONFLICT_CLONE="${CASE_CONFLICT}/other"
+CONFLICT_BIN="${CASE_CONFLICT}/conflict_bin"
+CONFLICT_PUSH_COUNT="${CASE_CONFLICT}/push_count"
+mkdir -p "${CONFLICT_BIN}"
+printf '0\n' > "${CONFLICT_PUSH_COUNT}"
+
+git clone "${CASE_CONFLICT}/remote.git" "${CONFLICT_CLONE}" >/dev/null 2>&1
+git -C "${CONFLICT_CLONE}" config user.name "other"
+git -C "${CONFLICT_CLONE}" config user.email "other@example.com"
+printf 'remote conflicting line\n' > "${CONFLICT_CLONE}/inbox/gdrive/keep.md"
+git -C "${CONFLICT_CLONE}" add inbox/gdrive/keep.md
+git -C "${CONFLICT_CLONE}" commit -q -m "remote conflict commit"
+git -C "${CONFLICT_CLONE}" push -q origin main
+
+cat > "${CONFLICT_BIN}/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "push" ]; then
+  count="\$(cat "${CONFLICT_PUSH_COUNT}")"
+  count=\$((count + 1))
+  printf '%s\n' "\${count}" > "${CONFLICT_PUSH_COUNT}"
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "${CONFLICT_BIN}/git"
+
+cp -r "${CASE_CONFLICT}/work/inbox/gdrive/." "${CASE_CONFLICT}/stage/"
+printf 'local conflicting line\n' > "${CASE_CONFLICT}/stage/keep.md"
+if CONFLICT_LOG="$(
+  cd "${CASE_CONFLICT}/work"
+  env PATH="${CONFLICT_BIN}:${PATH}" STAGE_DIR="${CASE_CONFLICT}/stage" IS_ROOT_TARGET=false \
+    CLEAN_SUBDIR="inbox/gdrive" PUSH_MODE=direct STAGED_COUNT=4 STAGED_BYTES=38 \
+    GITHUB_REF_NAME=main bash "${DELIVER_SH}" 2>&1
+)"; then
+  echo "::error::[FAIL] conflict case unexpectedly succeeded"
+  exit 1
+fi
+if ! printf '%s' "${CONFLICT_LOG}" | grep -q 'Git rebase conflict'; then
+  echo "::error::[FAIL] conflict case missing expected error: ${CONFLICT_LOG}"
+  exit 1
+fi
+if [ "$(cat "${CONFLICT_PUSH_COUNT}")" != "0" ]; then
+  echo "::error::[FAIL] conflict case attempted push $(cat "${CONFLICT_PUSH_COUNT}") time(s)"
+  exit 1
+fi
+if [ -d "${CASE_CONFLICT}/work/.git/rebase-merge" ] || [ -d "${CASE_CONFLICT}/work/.git/rebase-apply" ]; then
+  echo "::error::[FAIL] conflict case left unfinished rebase state"
+  exit 1
+fi
+echo "[PASS] direct-push-conflict-fails-closed-without-retry"
+
 # --- 4. PR mode: creates sync/gdrive-* branch + --open-pr invokes gh ---
 CASE_PR="$(setup_repo pr)"
 cp -r "${CASE_PR}/work/inbox/gdrive/." "${CASE_PR}/stage/"

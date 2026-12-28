@@ -214,18 +214,32 @@ else
   fi
 
   if [ "${PUSH_MODE}" = "direct" ]; then
-    git fetch origin "${GITHUB_REF_NAME}" --depth=10
-    if ! git rebase "origin/${GITHUB_REF_NAME}"; then
-      git rebase --abort || true
-      echo "[INFO] Shallow rebase failed; fetching full history for retry..."
-      git fetch origin "${GITHUB_REF_NAME}" --unshallow || git fetch origin "${GITHUB_REF_NAME}"
+    MAX_PUSH_ATTEMPTS=3
+    PUSH_OK=false
+    for ((attempt = 1; attempt <= MAX_PUSH_ATTEMPTS; attempt++)); do
+      git fetch origin "${GITHUB_REF_NAME}" --depth=10
       if ! git rebase "origin/${GITHUB_REF_NAME}"; then
         git rebase --abort || true
-        echo "::error::Git rebase conflict with remote branch ${GITHUB_REF_NAME}. Please resolve locally and re-run."
-        exit 1
+        echo "[INFO] Shallow rebase failed; fetching full history for retry..."
+        git fetch origin "${GITHUB_REF_NAME}" --unshallow || git fetch origin "${GITHUB_REF_NAME}"
+        if ! git rebase "origin/${GITHUB_REF_NAME}"; then
+          git rebase --abort || true
+          echo "::error::Git rebase conflict with remote branch ${GITHUB_REF_NAME}. Please resolve locally and re-run."
+          exit 1
+        fi
       fi
+      if git push -q origin "HEAD:${GITHUB_REF_NAME}"; then
+        PUSH_OK=true
+        break
+      fi
+      if [ "${attempt}" -lt "${MAX_PUSH_ATTEMPTS}" ]; then
+        echo "[INFO] Push rejected on attempt ${attempt}/${MAX_PUSH_ATTEMPTS}; re-fetching and rebasing before retry..."
+      fi
+    done
+    if [ "${PUSH_OK}" != "true" ]; then
+      echo "::error::Failed to push to ${GITHUB_REF_NAME} after ${MAX_PUSH_ATTEMPTS} attempts."
+      exit 1
     fi
-    git push -q origin "HEAD:${GITHUB_REF_NAME}"
   else
     git push -q origin "HEAD:refs/heads/${DELIVERED_BRANCH}"
   fi

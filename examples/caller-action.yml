@@ -28,8 +28,8 @@ jobs:
 
       - name: Sync from Google Drive
         id: gdrive
-        # Replace @main with a pinned release tag (e.g. @v1.0.0) or full commit SHA in production.
-        uses: r3v01nter/Gdrive-to-Github-Action@main
+        # For high-security deployments, pin to a full commit SHA instead of @v1.0.0.
+        uses: r3v01nter/Gdrive-to-Github-Action@v1.0.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

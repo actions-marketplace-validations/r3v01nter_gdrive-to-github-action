@@ -90,9 +90,9 @@ jobs:
           fetch-depth: 10
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
-      # so invoke this repository's root composite Action directly. Pin to a release tag/SHA after v1.0.0.
+      # so invoke this repository's root composite Action directly. Pin to a full commit SHA for high-security use.
       - name: Sync Google Drive folder
-        uses: r3v01nter/Gdrive-to-Github-Action@main
+        uses: r3v01nter/Gdrive-to-Github-Action@v1.0.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

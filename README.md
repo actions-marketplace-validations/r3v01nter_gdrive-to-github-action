@@ -23,7 +23,7 @@ Add this step to any workflow after checking out your repository:
   with:
     fetch-depth: 10
 
-- uses: r3v01nter/Gdrive-to-Github-Action@main # pin a release tag or commit SHA in production
+- uses: r3v01nter/Gdrive-to-Github-Action@v1.0.0 # pin a full commit SHA for high-security deployments
   with:
     gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
     gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
@@ -39,7 +39,7 @@ Need a full workflow or a one-call wrapper for manual mobile runs? See [examples
 1. Create a Google Cloud Service Account JSON key and store it as secret `GDRIVE_SA_JSON`.
 2. Share only your dedicated source folder with the Service Account `client_email` as **Viewer** (`drive.readonly`).
 3. Store the folder ID from its URL as secret `GDRIVE_FOLDER_ID`.
-4. Grant workflow permissions: `contents: write` (and `pull-requests: write` when `push_mode: pr`).
+4. Grant workflow permissions: `contents: write` (and `pull-requests: write` when `push_mode: pr`). For `push_mode: pr`, also enable `Allow GitHub Actions to create and approve pull requests` under `Settings → Actions → General → Workflow permissions`.
 
 ## Inputs
 

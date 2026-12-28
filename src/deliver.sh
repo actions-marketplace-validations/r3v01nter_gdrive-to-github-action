@@ -28,8 +28,19 @@ open_pr() {
   local display_target="${CLEAN_SUBDIR:-.}"
   local pr_title="chore(sync): Google Drive delivery (${PR_COMMIT})"
   local pr_body="Automated sync from Google Drive (run \`${GITHUB_RUN_ID:-local}\`, commit \`${PR_COMMIT}\`, target \`${display_target}\`). Review before merging."
-  local pr_url
-  pr_url="$(gh pr create --base "${GITHUB_REF_NAME}" --head "${PR_HEAD}" --title "${pr_title}" --body "${pr_body}")"
+  local pr_url err_file err_msg
+  err_file="$(mktemp)"
+  if ! pr_url="$(gh pr create --base "${GITHUB_REF_NAME}" --head "${PR_HEAD}" --title "${pr_title}" --body "${pr_body}" 2>"${err_file}")"; then
+    err_msg="$(cat "${err_file}")"
+    rm -f "${err_file}"
+    if printf '%s' "${err_msg}" | grep -qi 'not permitted to create or approve pull requests'; then
+      echo "::error::Branch '${PR_HEAD}' has been pushed to remote, but GitHub Actions is not allowed to create Pull Requests in this repository. Enable 'Allow GitHub Actions to create and approve pull requests' under Settings → Actions → General → Workflow permissions (or switch to push_mode: direct)."
+    else
+      echo "::error::Failed to create Pull Request for branch '${PR_HEAD}': ${err_msg}"
+    fi
+    exit 1
+  fi
+  rm -f "${err_file}"
   echo "[INFO] Created PR: ${pr_url}"
   emit_output "pr_url" "${pr_url}"
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

@@ -413,4 +413,32 @@ grep -q "^${PR_BRANCH}$" "${GH_ARGS_LOG}"
 grep -q "https://github.com/example/repo/pull/99" "${SUM_PR}"
 echo "[PASS] pr-mode-branch-push-and-open-pr"
 
+# --- 4b. --open-pr emits actionable guidance on Actions PR permission denial ---
+cat > "${FAKE_BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)" >&2
+exit 1
+EOF
+chmod +x "${FAKE_BIN}/gh"
+
+if PR_DENY_LOG="$(
+  cd "${CASE_PR}/work"
+  env PATH="${FAKE_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="${PR_BRANCH}" PR_COMMIT="${PR_COMMIT}" CLEAN_SUBDIR="inbox/gdrive" \
+    GITHUB_REF_NAME=main GITHUB_RUN_ID=424242 \
+    bash "${DELIVER_SH}" --open-pr 2>&1
+)"; then
+  echo "::error::[FAIL] --open-pr should have failed on permission denial"
+  exit 1
+fi
+if ! printf '%s' "${PR_DENY_LOG}" | grep -q 'Allow GitHub Actions to create and approve pull requests'; then
+  echo "::error::[FAIL] --open-pr missing actionable PR permission hint: ${PR_DENY_LOG}"
+  exit 1
+fi
+if ! printf '%s' "${PR_DENY_LOG}" | grep -q "${PR_BRANCH}"; then
+  echo "::error::[FAIL] --open-pr permission hint did not mention pushed branch ${PR_BRANCH}: ${PR_DENY_LOG}"
+  exit 1
+fi
+echo "[PASS] pr-mode-permission-denied-actionable-hint"
+
 echo "All deliver.sh end-to-end tests passed."

@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate YAML, Python syntax, links, and secret hygiene
+        shell: bash
+        run: |
+          python3 - << 'PYEOF'
+          import ast
+          import pathlib
+          import re
+          import sys
+          import yaml
+
+          root = pathlib.Path(".").resolve()
+          errors = []
+
+          # 1. Exact-case relative Markdown link check
+          exact_paths = {
+              p.relative_to(root).as_posix()
+              for p in root.rglob("*")
+              if ".git" not in p.parts
+          }
+          link_re = re.compile(r"\[[^\]]*\]\((\.{1,2}/[^)#]+)(?:#[^)]*)?\)")
+          for md in sorted(root.rglob("*.md")):
+              if ".git" in md.parts:
+                  continue
+              text = md.read_text(encoding="utf-8")
+              for m in link_re.finditer(text):
+                  rel = m.group(1)
+                  resolved = (md.parent / rel).resolve()
+                  try:
+                      norm = resolved.relative_to(root).as_posix()
+                  except ValueError:
+                      errors.append(f"[LINK_ESCAPE] {md.relative_to(root)} -> {rel}")
+                      continue
+                  if norm not in exact_paths:
+                      errors.append(f"[BROKEN_LINK] {md.relative_to(root)} -> {rel} ({norm})")
+
+          # 2. Secret hygiene scan across tracked repo files
+          secret_re = re.compile(
+              r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})"
+          )
+          for f in sorted(root.rglob("*")):
+              if not f.is_file() or ".git" in f.parts:
+                  continue
+              try:
+                  text = f.read_text(encoding="utf-8")
+              except Exception:
+                  continue
+              if secret_re.search(text):
+                  errors.append(f"[SUSPECTED_SECRET] {f.relative_to(root)}")
+
+          # 3. YAML schema sanity for action.yml, workflows, examples, and dependabot.yml
+          yaml_targets = [
+              root / "action.yml",
+              root / ".github/dependabot.yml",
+              *sorted((root / ".github/workflows").glob("*.yml")),
+              *sorted((root / "examples").glob("*.yml")),
+          ]
+          for yp in yaml_targets:
+              data = yaml.safe_load(yp.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  errors.append(f"[INVALID_YAML] {yp.relative_to(root)}")
+                  continue
+              if yp.name == "action.yml":
+                  if data.get("runs", {}).get("using") != "composite":
+                      errors.append("[INVALID_ACTION] action.yml must use composite runner")
+                  if not data.get("branding", {}).get("icon") or not data.get("branding", {}).get("color"):
+                      errors.append("[MISSING_BRANDING] action.yml must define branding icon and color")
+                  for step in data.get("runs", {}).get("steps", []):
+                      env_map = step.get("env") or {}
+                      if step.get("id") not in ("validate", "pull"):
+                          if "GDRIVE_SA_JSON" in env_map or "GDRIVE_FOLDER_ID" in env_map:
+                              errors.append(f"[SECRET_SCOPE] Drive secrets leaked into step {step.get('id')}")
+                      if step.get("id") != "open_pr" and "GH_TOKEN" in env_map:
+                          errors.append(f"[SECRET_SCOPE] GH_TOKEN leaked into step {step.get('id')}")
+              elif yp.name == "dependabot.yml":
+                  if "updates" not in data:
+                      errors.append("[INVALID_YAML] .github/dependabot.yml missing updates")
+              else:
+                  if "jobs" not in data:
+                      errors.append(f"[INVALID_YAML] {yp.relative_to(root)} missing jobs")
+
+          # 4. Validate Python syntax for src/ and tests/
+          for py in sorted(root.rglob("*.py")):
+              if ".git" in py.parts:
+                  continue
+              try:
+                  ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+              except SyntaxError as exc:
+                  errors.append(f"[PY_SYNTAX] {py.relative_to(root)}: {exc}")
+
+          if errors:
+              print("::error::Static checks failed:")
+              for e in errors:
+                  print(f"  - {e}")
+              sys.exit(1)
+
+          print("[PASS] YAML, Python AST, action secret scoping, links, and secret hygiene OK.")
+          PYEOF
+
+      - name: Run bash -n and ShellCheck on shell scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t SH_FILES < <(find src tests -type f -name '*.sh' | sort)
+          for f in "${SH_FILES[@]}"; do
+            bash -n "${f}"
+            echo "[PASS] bash -n: ${f}"
+          done
+          shellcheck --severity=warning "${SH_FILES[@]}"
+          echo "[PASS] shellcheck: ${#SH_FILES[@]} file(s)"
+
+      - name: Run guardrail unit and integration tests
+        shell: bash
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Run validate.sh tests
+        shell: bash
+        run: bash tests/test_validate.sh
+
+      - name: Run deliver.sh end-to-end tests
+        shell: bash
+        run: bash tests/test_deliver.sh

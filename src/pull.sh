@@ -13,13 +13,26 @@ MAX_RAW_BYTES="${MAX_RAW_BYTES_OVERRIDE:-1073741824}"   # 1 GiB raw download cei
 WARN_RAW_FILES="${WARN_RAW_FILES_OVERRIDE:-3000}"
 WARN_RAW_BYTES="${WARN_RAW_BYTES_OVERRIDE:-629145600}"  # 600 MiB proactive archive warning
 
-if [ -z "${RUNNER_TEMP:-}" ]; then
-  echo "::error::RUNNER_TEMP must be set."
+emit_error_code() {
+  local code="$1"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'error_code=%s\n' "${code}" >> "${GITHUB_OUTPUT}"
+  fi
+}
+
+fail_with() {
+  local code="$1"
+  local msg="$2"
+  emit_error_code "${code}"
+  echo "::error::${msg}"
   exit 1
+}
+
+if [ -z "${RUNNER_TEMP:-}" ]; then
+  fail_with "INVALID_INPUT" "RUNNER_TEMP must be set."
 fi
 if [ -z "${GDRIVE_SA_JSON:-}" ] || [ -z "${GDRIVE_FOLDER_ID:-}" ]; then
-  echo "::error::Missing required GDRIVE_SA_JSON or GDRIVE_FOLDER_ID."
-  exit 1
+  fail_with "INVALID_INPUT" "Missing required GDRIVE_SA_JSON or GDRIVE_FOLDER_ID."
 fi
 
 SA_FILE="${RUNNER_TEMP}/gdrive-sa.json"
@@ -39,8 +52,7 @@ trap cleanup EXIT
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 if [ "${OS_NAME}" != "Linux" ]; then
-  echo "::error::Unsupported runner OS '${OS_NAME}'; pinned rclone binaries target Linux only."
-  exit 1
+  fail_with "INVALID_INPUT" "Unsupported runner OS '${OS_NAME}'; pinned rclone binaries target Linux only."
 fi
 case "${ARCH_NAME}" in
   x86_64|amd64)
@@ -52,8 +64,7 @@ case "${ARCH_NAME}" in
     RCLONE_SHA256="${RCLONE_SHA256_ARM64}"
     ;;
   *)
-    echo "::error::Unsupported runner architecture '${ARCH_NAME}'; expected x86_64 or arm64/aarch64."
-    exit 1
+    fail_with "INVALID_INPUT" "Unsupported runner architecture '${ARCH_NAME}'; expected x86_64 or arm64/aarch64."
     ;;
 esac
 
@@ -61,15 +72,18 @@ RCLONE_ZIP="rclone-${RCLONE_VERSION}-${RCLONE_ARCH}.zip"
 RCLONE_URL="https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/${RCLONE_ZIP}"
 
 if ! command -v rsync >/dev/null 2>&1; then
-  echo "::error::rsync is required on runner."
-  exit 1
+  fail_with "INVALID_INPUT" "rsync is required on runner."
 fi
 
 # Install pinned rclone into RUNNER_TEMP (no sudo required)
 rm -rf "${RCLONE_DL}" "${RCLONE_BIN_DIR}"
 mkdir -p "${RCLONE_DL}" "${RCLONE_BIN_DIR}"
-curl -fsSL --retry 3 --max-time 60 "${RCLONE_URL}" -o "${RCLONE_DL}/${RCLONE_ZIP}"
-echo "${RCLONE_SHA256}  ${RCLONE_DL}/${RCLONE_ZIP}" | sha256sum -c -
+if ! curl -fsSL --retry 3 --max-time 60 "${RCLONE_URL}" -o "${RCLONE_DL}/${RCLONE_ZIP}"; then
+  fail_with "PULL_FAILED" "Failed to download pinned rclone archive (${RCLONE_ZIP})."
+fi
+if ! echo "${RCLONE_SHA256}  ${RCLONE_DL}/${RCLONE_ZIP}" | sha256sum -c -; then
+  fail_with "PULL_FAILED" "SHA-256 verification failed for ${RCLONE_ZIP}."
+fi
 unzip -q -o "${RCLONE_DL}/${RCLONE_ZIP}" -d "${RCLONE_DL}"
 install -m 755 "${RCLONE_DL}/rclone-${RCLONE_VERSION}-${RCLONE_ARCH}/rclone" "${RCLONE_BIN}"
 rm -rf "${RCLONE_DL}"
@@ -120,8 +134,11 @@ if [ -n "${MAX_AGE:-}" ]; then
 fi
 
 echo "[INFO] Checking source folder summary (count & total size only):"
-SIZE_JSON="$("${RCLONE_BIN}" size --json "gdrive_outbox:" "${RCLONE_ARGS[@]}")"
-python3 - "${SIZE_JSON}" "${MAX_RAW_FILES}" "${MAX_RAW_BYTES}" "${WARN_RAW_FILES}" "${WARN_RAW_BYTES}" << 'PYSIZE'
+if ! SIZE_JSON="$("${RCLONE_BIN}" size --json "gdrive_outbox:" "${RCLONE_ARGS[@]}")"; then
+  fail_with "PULL_FAILED" "rclone size failed for Google Drive source folder."
+fi
+
+if ! python3 - "${SIZE_JSON}" "${MAX_RAW_FILES}" "${MAX_RAW_BYTES}" "${WARN_RAW_FILES}" "${WARN_RAW_BYTES}" "${GITHUB_OUTPUT:-}" << 'PYSIZE'
 import json
 import sys
 
@@ -132,54 +149,84 @@ max_files = int(sys.argv[2])
 max_bytes = int(sys.argv[3])
 warn_files = int(sys.argv[4])
 warn_bytes = int(sys.argv[5])
+out_file = sys.argv[6]
+
+def emit_code(code: str) -> None:
+    if out_file:
+        with open(out_file, "a", encoding="utf-8") as fh:
+            fh.write(f"error_code={code}\n")
 
 print(f"[INFO] Pre-download count={count}, bytes={total_bytes}")
 if count > max_files:
+    emit_code("SIZE_CEILING_EXCEEDED")
     print(f"::error::Source file count ({count}) exceeds MAX_RAW_FILES ceiling ({max_files}). Archive old files first.")
     sys.exit(1)
 if total_bytes > max_bytes:
+    emit_code("SIZE_CEILING_EXCEEDED")
     print(f"::error::Source total size ({total_bytes} B) exceeds MAX_RAW_BYTES ceiling ({max_bytes} B). Archive old files first.")
     sys.exit(1)
 if count >= warn_files or total_bytes >= warn_bytes:
     print(f"::warning::Source approaching hard ceiling (count={count}/{max_files}, bytes={total_bytes}/{max_bytes}). Archive old files or pass max_age.")
 PYSIZE
+then
+  exit 1
+fi
 
 echo "[INFO] Checking for duplicate relative paths in source folder..."
-"${RCLONE_BIN}" lsf -R --files-only "gdrive_outbox:" "${RCLONE_ARGS[@]}" > "${LSF_FILE}"
-python3 - "${DEBUG_LISTING:-false}" "${LSF_FILE}" << 'PYDUP'
+if ! "${RCLONE_BIN}" lsf -R --files-only "gdrive_outbox:" "${RCLONE_ARGS[@]}" > "${LSF_FILE}"; then
+  fail_with "PULL_FAILED" "rclone lsf failed for Google Drive source folder."
+fi
+
+if ! python3 - "${DEBUG_LISTING:-false}" "${LSF_FILE}" "${GITHUB_OUTPUT:-}" << 'PYDUP'
 import collections
+import re
 import sys
 
 debug_listing = sys.argv[1].strip().lower() == "true"
 lsf_path = sys.argv[2]
+out_file = sys.argv[3]
+
+def safe_log_str(value: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+    if cleaned.startswith("::"):
+        cleaned = "\\" + cleaned
+    return cleaned
+
 # Preserve leading/trailing spaces inside filenames; strip only line endings.
 with open(lsf_path, "r", encoding="utf-8", errors="replace") as fh:
     paths = [line.rstrip("\r\n") for line in fh if line.rstrip("\r\n") != ""]
 counts = collections.Counter(paths)
 dups = sorted(p for p, c in counts.items() if c > 1)
 if dups:
+    if out_file:
+        with open(out_file, "a", encoding="utf-8") as fh:
+            fh.write("error_code=DUPLICATE_DRIVE_PATH\n")
     print(
         f"::error::Found {len(dups)} duplicate relative path(s) in Google Drive source folder. "
         "rclone silently skips duplicate names; rename, deduplicate, or remove colliding files/exports before re-running."
     )
     if debug_listing:
         for p in dups[:100]:
-            print(f"  - duplicate ({counts[p]}x): {p}")
+            print(f"  - duplicate ({counts[p]}x): {safe_log_str(p)}")
         if len(dups) > 100:
             print(f"  ... ({len(dups) - 100} more)")
     else:
         print("[INFO] Duplicate paths are redacted when debug_listing=false.")
     sys.exit(1)
 print(f"[INFO] Duplicate path check passed ({len(paths)} unique file path(s)).")
+if debug_listing and paths:
+    print("[DEBUG] debug_listing=true — listing filenames in gdrive_outbox:")
+    for p in paths:
+        print(f"  - {safe_log_str(p)}")
 PYDUP
-
-if [ "${DEBUG_LISTING:-false}" = "true" ] && [ -s "${LSF_FILE}" ]; then
-  echo "[DEBUG] debug_listing=true — listing filenames in gdrive_outbox:"
-  cat "${LSF_FILE}"
+then
+  exit 1
 fi
 
 echo "[INFO] Downloading files from gdrive_outbox..."
 DL_START="$(date +%s)"
-"${RCLONE_BIN}" copy "gdrive_outbox:" "${RAW_DIR}" "${RCLONE_ARGS[@]}"
+if ! "${RCLONE_BIN}" copy "gdrive_outbox:" "${RAW_DIR}" "${RCLONE_ARGS[@]}"; then
+  fail_with "PULL_FAILED" "rclone copy failed while downloading from Google Drive."
+fi
 DL_END="$(date +%s)"
 echo "[TIMING] Download phase took $((DL_END - DL_START))s"

@@ -21,6 +21,10 @@ inputs:
     description: "Optional expected branch name (defaults to actual checked-out branch; aborts on mismatch or detached HEAD)."
     required: false
     default: ""
+  pr_branch:
+    description: "Optional deterministic branch name for push_mode='pr' (defaults to sync/gdrive or a deterministic slug per target_subdir)."
+    required: false
+    default: ""
   unzip_archives:
     description: "Safely extract .zip archives in the source folder and skip raw .zip files."
     required: false
@@ -34,11 +38,11 @@ inputs:
     required: false
     default: "md,csv,pptx,pdf"
   push_mode:
-    description: "Delivery mode: 'direct' (push to checked-out branch) or 'pr' (create branch and open Pull Request)."
+    description: "Delivery mode: 'direct' (push to checked-out branch) or 'pr' (reuse deterministic PR branch and create/update PR)."
     required: false
     default: "direct"
   commit_message:
-    description: "Optional custom commit message (defaults to a UTC timestamped chore(sync) message)."
+    description: "Optional custom commit message (whitespace-only falls back to a UTC timestamped chore(sync) message)."
     required: false
     default: ""
   debug_listing:
@@ -47,6 +51,10 @@ inputs:
     default: "false"
   skip_nested_zips:
     description: "Skip nested .zip archives inside ZIPs with a warning instead of failing (default false)."
+    required: false
+    default: "false"
+  allow_agent_config_files:
+    description: "Allow AI agent rules and MCP config files (e.g. CLAUDE.md, AGENTS.md, .mcp.json, .cursor/) with a warning (default false)."
     required: false
     default: "false"
   mirror_delete:
@@ -66,7 +74,7 @@ inputs:
     required: false
     default: ""
   github_token:
-    description: "Token used for HTTPS git fetch/push in deliver and opening a Pull Request when push_mode='pr'."
+    description: "Token used for HTTPS git fetch/push in deliver and opening/updating a Pull Request when push_mode='pr'."
     required: false
     default: ${{ github.token }}
 
@@ -75,13 +83,13 @@ outputs:
     description: "'true' if a commit was created and pushed, otherwise 'false'."
     value: ${{ steps.deliver.outputs.has_changes }}
   delivered_branch:
-    description: "Branch name that received the commit (when has_changes='true')."
+    description: "Branch name that received the commit (when has_changes='true') or matched PR branch."
     value: ${{ steps.deliver.outputs.delivered_branch }}
   commit_sha:
-    description: "Short SHA of the delivered commit (when has_changes='true')."
+    description: "Short SHA of the delivered commit (when has_changes='true') or matching PR commit."
     value: ${{ steps.deliver.outputs.commit_sha }}
   pr_url:
-    description: "URL of the opened Pull Request (when push_mode='pr' and has_changes='true')."
+    description: "URL of the opened or updated Pull Request (when push_mode='pr' and has_changes='true')."
     value: ${{ steps.open_pr.outputs.pr_url }}
   staged_count:
     description: "Number of staged files that passed guardrails."
@@ -98,6 +106,9 @@ outputs:
   delete_snapshot_token:
     description: "Two-phase deletion snapshot token (DELETE:<count>:<sha256_16>) when mirror_delete=true."
     value: ${{ steps.deliver.outputs.delete_snapshot_token }}
+  error_code:
+    description: "Machine-readable error code when a step fails closed (empty string on success)."
+    value: ${{ steps.open_pr.outputs.error_code || steps.deliver.outputs.error_code || steps.guardrails.outputs.error_code || steps.pull.outputs.error_code || steps.validate.outputs.error_code || '' }}
 
 runs:
   using: "composite"
@@ -110,6 +121,7 @@ runs:
         GDRIVE_FOLDER_ID: ${{ inputs.gdrive_folder_id }}
         INPUT_TARGET_SUBDIR: ${{ inputs.target_subdir }}
         RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
+        RAW_PR_BRANCH: ${{ inputs.pr_branch }}
         RAW_UNZIP_ARCHIVES: ${{ inputs.unzip_archives }}
         RAW_EXPORT_GOOGLE_DOCS: ${{ inputs.export_google_docs }}
         RAW_EXPORT_FORMATS: ${{ inputs.google_docs_export_formats }}
@@ -119,6 +131,7 @@ runs:
         RAW_MAX_AGE: ${{ inputs.max_age }}
         RAW_PUSH_MODE: ${{ inputs.push_mode }}
         RAW_SKIP_NESTED_ZIPS: ${{ inputs.skip_nested_zips }}
+        RAW_ALLOW_AGENT_CONFIG_FILES: ${{ inputs.allow_agent_config_files }}
         RAW_EXEMPT_GH_SHA256: ${{ inputs.exempt_github_token_sha256 }}
       run: |
         set -euo pipefail
@@ -149,8 +162,10 @@ runs:
         UNZIP_ARCHIVES: ${{ steps.validate.outputs.unzip_archives }}
         DEBUG_LISTING: ${{ steps.validate.outputs.debug_listing }}
         SKIP_NESTED_ZIPS: ${{ steps.validate.outputs.skip_nested_zips }}
+        ALLOW_AGENT_CONFIG_FILES: ${{ steps.validate.outputs.allow_agent_config_files }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
         EXEMPT_GH_SHA256: ${{ steps.validate.outputs.exempt_gh_sha256 }}
+        IS_PRIVATE_REPO: ${{ github.event.repository.private || false }}
       run: |
         set -euo pipefail
         echo "::group::Extract ZIPs and run security guardrails"
@@ -165,6 +180,7 @@ runs:
         IS_ROOT_TARGET: ${{ steps.validate.outputs.is_root_target }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
         TARGET_BRANCH: ${{ steps.validate.outputs.target_branch }}
+        PR_BRANCH: ${{ steps.validate.outputs.pr_branch }}
         UNZIP_ARCHIVES: ${{ steps.validate.outputs.unzip_archives }}
         EXPORT_GOOGLE_DOCS: ${{ steps.validate.outputs.export_google_docs }}
         GOOGLE_DOCS_EXPORT_FORMATS: ${{ steps.validate.outputs.google_docs_export_formats }}
@@ -185,7 +201,7 @@ runs:
         trap 'echo "::endgroup::"' EXIT
         bash "${GITHUB_ACTION_PATH}/src/deliver.sh"
 
-    - name: Open Pull Request (when push_mode=pr)
+    - name: Open or update Pull Request (when push_mode=pr)
       id: open_pr
       if: steps.validate.outputs.push_mode == 'pr' && steps.deliver.outputs.has_changes == 'true'
       shell: bash
@@ -197,7 +213,7 @@ runs:
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
       run: |
         set -euo pipefail
-        echo "::group::Open Pull Request"
+        echo "::group::Open or update Pull Request"
         trap 'echo "::endgroup::"' EXIT
         bash "${GITHUB_ACTION_PATH}/src/deliver.sh" --open-pr
 

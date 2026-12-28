@@ -25,11 +25,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 10
+          persist-credentials: false
 
       - name: Sync from Google Drive
         id: gdrive
-        # Pinned to v1.0.0; pin a full 40-char commit SHA for maximum supply-chain assurance.
-        uses: r3v01nter/gdrive-to-github-action@v1.0.0
+        # Pre-release tracks @main. Pin to @v1.0.0 or a full 40-char commit SHA after release.
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
@@ -41,4 +42,7 @@ jobs:
 
       - name: Report outcome
         if: steps.gdrive.outputs.has_changes == 'true'
-        run: echo "Synced ${{ steps.gdrive.outputs.staged_count }} files -> ${{ steps.gdrive.outputs.pr_url }}"
+        env:
+          STAGED_COUNT: ${{ steps.gdrive.outputs.staged_count }}
+          PR_URL: ${{ steps.gdrive.outputs.pr_url }}
+        run: echo "Synced ${STAGED_COUNT} files -> ${PR_URL}"

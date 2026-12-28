@@ -8,6 +8,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PULL_SH="${REPO_ROOT}/src/pull.sh"
 PINNED_SHA256_AMD64="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
 PINNED_SHA256_ARM64="3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698"
+VALID_SA='{"type":"service_account","project_id":"test","client_email":"svc@test.iam.gserviceaccount.com","private_key":"stub-key-material"}'
 
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
@@ -148,11 +149,14 @@ run_pull() {
   local rt="${TMP_ROOT}/${case_name}"
   mkdir -p "${rt}"
   local log_file="${rt}/rclone.log"
+  local out_file="${rt}/gh_out.txt"
   : > "${log_file}"
+  : > "${out_file}"
   env \
     PATH="${FAKE_BIN}:${PATH}" \
     RUNNER_TEMP="${rt}" \
-    GDRIVE_SA_JSON='{"type":"service_account","project_id":"test"}' \
+    GITHUB_OUTPUT="${out_file}" \
+    GDRIVE_SA_JSON="${VALID_SA}" \
     GDRIVE_FOLDER_ID="1AbCdEfGhIjKlMnOpQrStUvWxYz" \
     FAKE_RCLONE_LOG="${log_file}" \
     "$@" \
@@ -226,7 +230,7 @@ fi
 assert_creds_cleaned "warn_bytes"
 echo "[PASS] pull-warn-byte-threshold"
 
-# 4. Hard ceilings fail before rclone copy and still clean credentials via trap EXIT
+# 4. Hard ceilings fail before rclone copy, emit SIZE_CEILING_EXCEEDED, and clean creds
 if OUT_MAX_FILES="$(run_pull "max_files" \
   WARN_RAW_FILES_OVERRIDE=3 MAX_RAW_FILES_OVERRIDE=5 \
   FAKE_SIZE_JSON='{"count":6,"bytes":100}' 2>&1)"; then
@@ -237,6 +241,7 @@ if ! printf '%s' "${OUT_MAX_FILES}" | grep -q 'MAX_RAW_FILES'; then
   echo "::error::[FAIL] max_files missing MAX_RAW_FILES error: ${OUT_MAX_FILES}"
   exit 1
 fi
+grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/max_files/gh_out.txt"
 if grep -q '^copy ' "${TMP_ROOT}/max_files/rclone.log"; then
   echo "::error::[FAIL] max_files invoked rclone copy after ceiling breach"
   exit 1
@@ -254,6 +259,7 @@ if ! printf '%s' "${OUT_MAX_BYTES}" | grep -q 'MAX_RAW_BYTES'; then
   echo "::error::[FAIL] max_bytes missing MAX_RAW_BYTES error: ${OUT_MAX_BYTES}"
   exit 1
 fi
+grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/max_bytes/gh_out.txt"
 if grep -q '^copy ' "${TMP_ROOT}/max_bytes/rclone.log"; then
   echo "::error::[FAIL] max_bytes invoked rclone copy after ceiling breach"
   exit 1
@@ -261,7 +267,7 @@ fi
 assert_creds_cleaned "max_bytes"
 echo "[PASS] pull-blocks-max-raw-bytes-and-cleans-creds"
 
-# 5. Duplicate Drive paths fail closed before copy; redact names when debug_listing=false
+# 5. Duplicate Drive paths fail closed with DUPLICATE_DRIVE_PATH; redact when debug_listing=false
 DUP_LIST=$'docs/dup.md\ndocs/unique.md\ndocs/dup.md\n'
 if OUT_DUP_QUIET="$(run_pull "dup_quiet" DEBUG_LISTING=false FAKE_LSF_OUT="${DUP_LIST}" 2>&1)"; then
   echo "::error::[FAIL] dup_quiet should have failed on duplicate paths"
@@ -271,6 +277,7 @@ if ! printf '%s' "${OUT_DUP_QUIET}" | grep -q 'Found 1 duplicate relative path';
   echo "::error::[FAIL] dup_quiet missing duplicate count error: ${OUT_DUP_QUIET}"
   exit 1
 fi
+grep -q '^error_code=DUPLICATE_DRIVE_PATH$' "${TMP_ROOT}/dup_quiet/gh_out.txt"
 if printf '%s' "${OUT_DUP_QUIET}" | grep -q 'docs/dup.md'; then
   echo "::error::[FAIL] dup_quiet leaked duplicate filename when debug_listing=false"
   exit 1
@@ -293,6 +300,20 @@ fi
 assert_creds_cleaned "dup_debug"
 echo "[PASS] pull-blocks-duplicate-paths-debug-listing"
 
+# 5b. debug_listing neutralizes leading "::" workflow commands in Drive filenames
+CMD_INJ_LIST=$'::set-env name=EVIL::1\nnormal.md\n'
+OUT_CMD_INJ="$(run_pull "cmd_inj" DEBUG_LISTING=true FAKE_LSF_OUT="${CMD_INJ_LIST}" 2>&1)"
+if printf '%s\n' "${OUT_CMD_INJ}" | grep -Eq '^::set-env'; then
+  echo "::error::[FAIL] debug_listing emitted raw leading workflow command: ${OUT_CMD_INJ}"
+  exit 1
+fi
+if ! printf '%s\n' "${OUT_CMD_INJ}" | grep -Fq '\::set-env name=EVIL::1'; then
+  echo "::error::[FAIL] debug_listing did not neutralize workflow command: ${OUT_CMD_INJ}"
+  exit 1
+fi
+assert_creds_cleaned "cmd_inj"
+echo "[PASS] pull-debug-listing-neutralizes-workflow-commands"
+
 # 6. ARM64 architecture selects pinned linux-arm64 archive and hash; unknown arch fails closed
 ARM_CURL_LOG="${TMP_ROOT}/arm64_curl.log"
 : > "${ARM_CURL_LOG}"
@@ -313,6 +334,7 @@ if ! printf '%s' "${OUT_BAD_ARCH}" | grep -q 'Unsupported runner architecture'; 
   echo "::error::[FAIL] bad_arch missing architecture error: ${OUT_BAD_ARCH}"
   exit 1
 fi
+grep -q '^error_code=INVALID_INPUT$' "${TMP_ROOT}/bad_arch/gh_out.txt"
 assert_creds_cleaned "bad_arch"
 echo "[PASS] pull-rejects-unsupported-arch"
 

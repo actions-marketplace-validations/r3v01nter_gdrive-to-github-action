@@ -12,11 +12,28 @@ permissions:
 
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure CI dependencies (shellcheck, rsync, PyYAML)
+        shell: bash
+        run: |
+          set -euo pipefail
+          MISSING=()
+          command -v shellcheck >/dev/null 2>&1 || MISSING+=(shellcheck)
+          command -v rsync >/dev/null 2>&1 || MISSING+=(rsync)
+          python3 -c "import yaml" >/dev/null 2>&1 || MISSING+=(python3-yaml)
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "${MISSING[@]}"
+          fi
 
       - name: Validate YAML, Python syntax, links, and secret hygiene
         shell: bash
@@ -55,7 +72,7 @@ jobs:
 
           # 2. Secret hygiene scan across tracked repo files
           secret_re = re.compile(
-              r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})"
+              r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[0-9A-Za-z_-]{20,}|pypi-AgEI[A-Za-z0-9_-]{40,})"
           )
           for f in sorted(root.rglob("*")):
               if not f.is_file() or ".git" in f.parts:
@@ -140,6 +157,36 @@ jobs:
 
           print("[PASS] YAML, Python AST, action secret scoping, links, and secret hygiene OK.")
           PYEOF
+
+      - name: Run pinned actionlint on workflows and examples
+        shell: bash
+        run: |
+          set -euo pipefail
+          AL_VER="1.7.12"
+          case "$(uname -m)" in
+            x86_64|amd64)
+              AL_ARCH="linux_amd64"
+              AL_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+              ;;
+            aarch64|arm64)
+              AL_ARCH="linux_arm64"
+              AL_SHA256="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
+              ;;
+            *)
+              echo "::error::Unsupported arch $(uname -m) for actionlint"
+              exit 1
+              ;;
+          esac
+          AL_TAR="actionlint_${AL_VER}_${AL_ARCH}.tar.gz"
+          AL_DIR="${RUNNER_TEMP}/actionlint"
+          mkdir -p "${AL_DIR}"
+          curl -fsSL --retry 3 --max-time 60 \
+            "https://github.com/rhysd/actionlint/releases/download/v${AL_VER}/${AL_TAR}" \
+            -o "${AL_DIR}/${AL_TAR}"
+          echo "${AL_SHA256}  ${AL_DIR}/${AL_TAR}" | sha256sum -c -
+          tar -xzf "${AL_DIR}/${AL_TAR}" -C "${AL_DIR}" actionlint
+          "${AL_DIR}/actionlint" .github/workflows/*.yml examples/*.yml
+          echo "[PASS] actionlint: workflows and examples clean."
 
       - name: Run bash -n and ShellCheck on shell scripts
         shell: bash

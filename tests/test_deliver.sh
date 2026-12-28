@@ -53,29 +53,32 @@ get_out() {
 # --- 1. Safety refusals: root + mirror_delete, and empty stage + mirror_delete ---
 CASE_REFUSE="$(setup_repo refuse)"
 printf 'keep\n' > "${CASE_REFUSE}/stage/keep.md"
+OUT_REFUSE1="${CASE_REFUSE}/out1.txt"
+: > "${OUT_REFUSE1}"
 if (
   cd "${CASE_REFUSE}/work"
   env STAGE_DIR="${CASE_REFUSE}/stage" IS_ROOT_TARGET=true CLEAN_SUBDIR="" \
     MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 \
-    GITHUB_REF_NAME=main bash "${DELIVER_SH}"
+    GITHUB_OUTPUT="${OUT_REFUSE1}" bash "${DELIVER_SH}"
 ) >/dev/null 2>&1; then
   echo "::error::[FAIL] deliver.sh allowed mirror_delete on repo root"
   exit 1
 fi
+[ "$(get_out "${OUT_REFUSE1}" error_code)" = "INVALID_INPUT" ]
 echo "[PASS] mirror-delete-refuses-root"
 
 if (
   cd "${CASE_REFUSE}/work"
   env STAGE_DIR="${CASE_REFUSE}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=0 \
-    GITHUB_REF_NAME=main bash "${DELIVER_SH}"
+    bash "${DELIVER_SH}"
 ) >/dev/null 2>&1; then
   echo "::error::[FAIL] deliver.sh allowed mirror_delete with STAGED_COUNT=0"
   exit 1
 fi
 echo "[PASS] mirror-delete-refuses-empty-stage"
 
-# --- 2. Two-phase snapshot delete: private preview, public redaction, mismatch, execute ---
+# --- 2. Two-phase snapshot delete: private preview (with fence-escape test), public redaction, mismatch, execute ---
 CASE_SNAP="$(setup_repo snap)"
 printf 'keep\n' > "${CASE_SNAP}/stage/keep.md"
 
@@ -86,7 +89,7 @@ SUM_PRIV="${CASE_SNAP}/sum_priv.md"
   cd "${CASE_SNAP}/work"
   env STAGE_DIR="${CASE_SNAP}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
-    IS_PRIVATE_REPO=true DEBUG_LISTING=false GITHUB_REF_NAME=main \
+    IS_PRIVATE_REPO=true DEBUG_LISTING=false \
     GITHUB_OUTPUT="${OUT_PRIV}" GITHUB_STEP_SUMMARY="${SUM_PRIV}" \
     bash "${DELIVER_SH}"
 )
@@ -99,6 +102,7 @@ if [ "$(get_out "${OUT_PRIV}" has_changes)" != "false" ]; then
   echo "::error::[FAIL] PREVIEW mode must emit has_changes=false"
   exit 1
 fi
+grep -q '^~~~~text$' "${SUM_PRIV}"
 for fname in a.md b.md 测试删除.md; do
   if ! grep -q "${fname}" "${SUM_PRIV}"; then
     echo "::error::[FAIL] private preview summary missing ${fname}"
@@ -109,7 +113,29 @@ for fname in a.md b.md 测试删除.md; do
     exit 1
   fi
 done
-echo "[PASS] snapshot-preview-private-utf8 (${TOKEN})"
+echo "[PASS] snapshot-preview-private-utf8-tilde-fence (${TOKEN})"
+
+# Fence escape regression: filenames containing ~~~~ cannot break out of Step Summary fence
+CASE_FENCE="$(setup_repo fence)"
+printf 'evil\n' > "${CASE_FENCE}/work/inbox/gdrive/break~~~~out.md"
+git -C "${CASE_FENCE}/work" add -A
+git -C "${CASE_FENCE}/work" commit -q -m "add tilde filename"
+git -C "${CASE_FENCE}/work" push -q origin main
+printf 'keep\n' > "${CASE_FENCE}/stage/keep.md"
+printf 'old a\n' > "${CASE_FENCE}/stage/a.md"
+printf 'old b\n' > "${CASE_FENCE}/stage/b.md"
+printf 'old zh\n' > "${CASE_FENCE}/stage/测试删除.md"
+SUM_FENCE="${CASE_FENCE}/sum_fence.md"
+: > "${SUM_FENCE}"
+(
+  cd "${CASE_FENCE}/work"
+  env STAGE_DIR="${CASE_FENCE}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=4 STAGED_BYTES=25 \
+    IS_PRIVATE_REPO=true GITHUB_STEP_SUMMARY="${SUM_FENCE}" \
+    bash "${DELIVER_SH}"
+)
+grep -q '^~~~~~text$' "${SUM_FENCE}"
+echo "[PASS] snapshot-preview-dynamic-tilde-fence-blocks-escape"
 
 OUT_PUB="${CASE_SNAP}/out_pub.txt"
 SUM_PUB="${CASE_SNAP}/sum_pub.md"
@@ -118,7 +144,7 @@ SUM_PUB="${CASE_SNAP}/sum_pub.md"
   cd "${CASE_SNAP}/work"
   env STAGE_DIR="${CASE_SNAP}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
-    IS_PRIVATE_REPO=false DEBUG_LISTING=false GITHUB_REF_NAME=main \
+    IS_PRIVATE_REPO=false DEBUG_LISTING=false \
     GITHUB_OUTPUT="${OUT_PUB}" GITHUB_STEP_SUMMARY="${SUM_PUB}" \
     bash "${DELIVER_SH}"
 )
@@ -135,19 +161,21 @@ echo "[PASS] snapshot-preview-public-redacted"
 EXP_COUNT="$(printf '%s' "${TOKEN}" | cut -d':' -f2)"
 EXP_HASH="$(printf '%s' "${TOKEN}" | cut -d':' -f3)"
 
-# Mismatch test: different set of 3 files must abort with zero deletions
+# Mismatch test: different set of 3 files must abort with zero deletions and SNAPSHOT_MISMATCH
 CASE_MISMATCH="$(setup_repo mismatch)"
 rm "${CASE_MISMATCH}/work/inbox/gdrive/a.md" "${CASE_MISMATCH}/work/inbox/gdrive/b.md" "${CASE_MISMATCH}/work/inbox/gdrive/测试删除.md"
 printf 'x\n' > "${CASE_MISMATCH}/work/inbox/gdrive/x.md"
 printf 'y\n' > "${CASE_MISMATCH}/work/inbox/gdrive/y.md"
 printf 'z\n' > "${CASE_MISMATCH}/work/inbox/gdrive/z.md"
 printf 'keep\n' > "${CASE_MISMATCH}/stage/keep.md"
+OUT_MM="${CASE_MISMATCH}/out_mm.txt"
+: > "${OUT_MM}"
 if MISMATCH_LOG="$(
   cd "${CASE_MISMATCH}/work"
   env STAGE_DIR="${CASE_MISMATCH}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
     EXPECTED_DELETE_COUNT="${EXP_COUNT}" EXPECTED_DELETE_HASH="${EXP_HASH}" \
-    STAGED_COUNT=1 GITHUB_REF_NAME=main bash "${DELIVER_SH}" 2>&1
+    STAGED_COUNT=1 GITHUB_OUTPUT="${OUT_MM}" bash "${DELIVER_SH}" 2>&1
 )"; then
   echo "::error::[FAIL] EXECUTE accepted mismatched 3-file snapshot"
   exit 1
@@ -156,6 +184,7 @@ if ! printf '%s' "${MISMATCH_LOG}" | grep -q "Snapshot mismatch" || [ ! -f "${CA
   echo "::error::[FAIL] Mismatch test did not abort cleanly: ${MISMATCH_LOG}"
   exit 1
 fi
+[ "$(get_out "${OUT_MM}" error_code)" = "SNAPSHOT_MISMATCH" ]
 echo "[PASS] snapshot-execute-rejects-mismatch"
 
 # Exact match execute deletes the 3 planned files and pushes commit #2
@@ -167,7 +196,7 @@ SUM_EXEC="${CASE_SNAP}/sum_exec.md"
   env STAGE_DIR="${CASE_SNAP}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
     EXPECTED_DELETE_COUNT="${EXP_COUNT}" EXPECTED_DELETE_HASH="${EXP_HASH}" \
-    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_REF_NAME=main \
+    STAGED_COUNT=1 STAGED_BYTES=5 \
     GITHUB_OUTPUT="${OUT_EXEC}" GITHUB_STEP_SUMMARY="${SUM_EXEC}" \
     bash "${DELIVER_SH}"
 )
@@ -186,7 +215,7 @@ if [ "${COMMITS_SNAP}" != "2" ]; then
 fi
 echo "[PASS] snapshot-execute-exact-match-utf8"
 
-# --- 3. Direct push mode: new file, no-op re-run, and rebase over concurrent commit ---
+# --- 3. Direct push mode: new file, whitespace-only commit_message fallback, no-op, rebase ---
 CASE_DIRECT="$(setup_repo direct)"
 cp -r "${CASE_DIRECT}/work/inbox/gdrive/." "${CASE_DIRECT}/stage/"
 printf 'new content\n' > "${CASE_DIRECT}/stage/added.md"
@@ -196,11 +225,15 @@ OUT_DIR1="${CASE_DIRECT}/out1.txt"
 (
   cd "${CASE_DIRECT}/work"
   env STAGE_DIR="${CASE_DIRECT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
-    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 GITHUB_REF_NAME=main \
+    PUSH_MODE=direct CUSTOM_COMMIT_MSG="   " STAGED_COUNT=5 STAGED_BYTES=40 \
     GITHUB_OUTPUT="${OUT_DIR1}" bash "${DELIVER_SH}"
 )
 if [ "$(get_out "${OUT_DIR1}" has_changes)" != "true" ]; then
   echo "::error::[FAIL] direct push failed to emit has_changes=true"
+  exit 1
+fi
+if ! git -C "${CASE_DIRECT}/work" log -1 --pretty=%s | grep -q '^chore(sync): sync deliverables from Google Drive'; then
+  echo "::error::[FAIL] whitespace-only commit_message did not fall back to default"
   exit 1
 fi
 
@@ -209,16 +242,16 @@ OUT_DIR2="${CASE_DIRECT}/out2.txt"
 (
   cd "${CASE_DIRECT}/work"
   env STAGE_DIR="${CASE_DIRECT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
-    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 GITHUB_REF_NAME=main \
+    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 \
     GITHUB_OUTPUT="${OUT_DIR2}" bash "${DELIVER_SH}"
 )
 if [ "$(get_out "${OUT_DIR2}" has_changes)" != "false" ]; then
   echo "::error::[FAIL] no-op re-run should emit has_changes=false"
   exit 1
 fi
-echo "[PASS] direct-push-and-noop"
+echo "[PASS] direct-push-whitespace-msg-and-noop"
 
-# Advance remote from another clone, then push another staged file to test rebase
+# Advance remote from another clone, then push from a narrow fetch refspec to verify explicit refspec fetch
 OTHER_CLONE="${CASE_DIRECT}/other"
 git clone "${CASE_DIRECT}/remote.git" "${OTHER_CLONE}" >/dev/null 2>&1
 git -C "${OTHER_CLONE}" config user.name "other"
@@ -228,20 +261,21 @@ git -C "${OTHER_CLONE}" add concurrent.md
 git -C "${OTHER_CLONE}" commit -q -m "remote commit"
 git -C "${OTHER_CLONE}" push -q origin main
 
+git -C "${CASE_DIRECT}/work" config --unset-all remote.origin.fetch || true
 printf 'after remote\n' > "${CASE_DIRECT}/stage/after_remote.md"
 OUT_DIR3="${CASE_DIRECT}/out3.txt"
 : > "${OUT_DIR3}"
 (
   cd "${CASE_DIRECT}/work"
   env STAGE_DIR="${CASE_DIRECT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
-    PUSH_MODE=direct STAGED_COUNT=6 STAGED_BYTES=53 GITHUB_REF_NAME=main \
+    PUSH_MODE=direct STAGED_COUNT=6 STAGED_BYTES=53 \
     GITHUB_OUTPUT="${OUT_DIR3}" bash "${DELIVER_SH}"
 )
 if [ ! -f "${CASE_DIRECT}/work/concurrent.md" ] || [ ! -f "${CASE_DIRECT}/work/inbox/gdrive/after_remote.md" ]; then
-  echo "::error::[FAIL] rebase did not preserve both remote and local commits"
+  echo "::error::[FAIL] explicit-refspec rebase did not preserve both remote and local commits"
   exit 1
 fi
-echo "[PASS] direct-push-rebase-over-remote-commit"
+echo "[PASS] direct-push-explicit-refspec-rebase"
 
 # --- 3b. Deterministic concurrent push retry (non-FF on attempt 1 -> rebase -> succeeds on attempt 2) ---
 CASE_RACE="$(setup_repo race)"
@@ -284,7 +318,7 @@ RACE_LOG="$(
   cd "${CASE_RACE}/work"
   env PATH="${RACE_BIN}:${PATH}" STAGE_DIR="${CASE_RACE}/stage" IS_ROOT_TARGET=false \
     CLEAN_SUBDIR="inbox/gdrive" PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=42 \
-    GITHUB_REF_NAME=main GITHUB_OUTPUT="${OUT_RACE}" bash "${DELIVER_SH}" 2>&1
+    GITHUB_OUTPUT="${OUT_RACE}" bash "${DELIVER_SH}" 2>&1
 )"
 if [ "$(cat "${RACE_PUSH_COUNT}")" != "2" ]; then
   echo "::error::[FAIL] expected 2 push attempts during race retry, got $(cat "${RACE_PUSH_COUNT}"): ${RACE_LOG}"
@@ -301,7 +335,7 @@ if ! git --git-dir="${CASE_RACE}/remote.git" show main:race_remote.md >/dev/null
 fi
 echo "[PASS] direct-push-retries-and-recovers-from-concurrent-push"
 
-# --- 3c. Real merge conflict fails closed immediately (no push retry, rebase aborted) ---
+# --- 3c. Real merge conflict fails closed immediately with REBASE_CONFLICT ---
 CASE_CONFLICT="$(setup_repo conflict)"
 CONFLICT_CLONE="${CASE_CONFLICT}/other"
 CONFLICT_BIN="${CASE_CONFLICT}/conflict_bin"
@@ -331,11 +365,13 @@ chmod +x "${CONFLICT_BIN}/git"
 
 cp -r "${CASE_CONFLICT}/work/inbox/gdrive/." "${CASE_CONFLICT}/stage/"
 printf 'local conflicting line\n' > "${CASE_CONFLICT}/stage/keep.md"
+OUT_CONF="${CASE_CONFLICT}/out_conf.txt"
+: > "${OUT_CONF}"
 if CONFLICT_LOG="$(
   cd "${CASE_CONFLICT}/work"
   env PATH="${CONFLICT_BIN}:${PATH}" STAGE_DIR="${CASE_CONFLICT}/stage" IS_ROOT_TARGET=false \
     CLEAN_SUBDIR="inbox/gdrive" PUSH_MODE=direct STAGED_COUNT=4 STAGED_BYTES=38 \
-    GITHUB_REF_NAME=main bash "${DELIVER_SH}" 2>&1
+    GITHUB_OUTPUT="${OUT_CONF}" bash "${DELIVER_SH}" 2>&1
 )"; then
   echo "::error::[FAIL] conflict case unexpectedly succeeded"
   exit 1
@@ -344,6 +380,7 @@ if ! printf '%s' "${CONFLICT_LOG}" | grep -q 'Git rebase conflict'; then
   echo "::error::[FAIL] conflict case missing expected error: ${CONFLICT_LOG}"
   exit 1
 fi
+[ "$(get_out "${OUT_CONF}" error_code)" = "REBASE_CONFLICT" ]
 if [ "$(cat "${CONFLICT_PUSH_COUNT}")" != "0" ]; then
   echo "::error::[FAIL] conflict case attempted push $(cat "${CONFLICT_PUSH_COUNT}") time(s)"
   exit 1
@@ -354,25 +391,25 @@ if [ -d "${CASE_CONFLICT}/work/.git/rebase-merge" ] || [ -d "${CASE_CONFLICT}/wo
 fi
 echo "[PASS] direct-push-conflict-fails-closed-without-retry"
 
-# --- 4. PR mode: creates sync/gdrive-* branch + --open-pr invokes gh ---
+# --- 4. Idempotent PR mode: creates deterministic sync/gdrive, skips duplicate tree, updates via force-with-lease + gh pr edit ---
 CASE_PR="$(setup_repo pr)"
 cp -r "${CASE_PR}/work/inbox/gdrive/." "${CASE_PR}/stage/"
-printf 'pr file\n' > "${CASE_PR}/stage/pr_note.md"
+printf 'pr file v1\n' > "${CASE_PR}/stage/pr_note.md"
 
-OUT_PR="${CASE_PR}/out_pr.txt"
+OUT_PR1="${CASE_PR}/out_pr1.txt"
 SUM_PR="${CASE_PR}/sum_pr.md"
-: > "${OUT_PR}"; : > "${SUM_PR}"
+: > "${OUT_PR1}"; : > "${SUM_PR}"
 (
   cd "${CASE_PR}/work"
   env STAGE_DIR="${CASE_PR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
-    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=36 GITHUB_REF_NAME=main \
-    GITHUB_RUN_ID=424242 GITHUB_OUTPUT="${OUT_PR}" GITHUB_STEP_SUMMARY="${SUM_PR}" \
+    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=36 GITHUB_RUN_ID=101 \
+    GITHUB_OUTPUT="${OUT_PR1}" GITHUB_STEP_SUMMARY="${SUM_PR}" \
     bash "${DELIVER_SH}"
 )
-PR_BRANCH="$(get_out "${OUT_PR}" delivered_branch)"
-PR_COMMIT="$(get_out "${OUT_PR}" commit_sha)"
-if [[ ! "${PR_BRANCH}" =~ ^sync/gdrive-[0-9]{8}-[0-9]{6}-424242$ ]]; then
-  echo "::error::[FAIL] unexpected PR branch: ${PR_BRANCH}"
+PR_BRANCH="$(get_out "${OUT_PR1}" delivered_branch)"
+PR_COMMIT1="$(get_out "${OUT_PR1}" commit_sha)"
+if [ "${PR_BRANCH}" != "sync/gdrive" ]; then
+  echo "::error::[FAIL] expected deterministic PR branch sync/gdrive, got: ${PR_BRANCH}"
   exit 1
 fi
 if [ "$(git --git-dir="${CASE_PR}/remote.git" rev-list --count main)" != "1" ]; then
@@ -385,61 +422,149 @@ if [ "$(git --git-dir="${CASE_PR}/remote.git" rev-list --count "${PR_BRANCH}")" 
 fi
 
 FAKE_BIN="${CASE_PR}/bin"
-GH_ARGS_LOG="${CASE_PR}/gh_args.txt"
+GH_LOG="${CASE_PR}/gh_calls.log"
+GH_STATE="${CASE_PR}/pr_exists"
 mkdir -p "${FAKE_BIN}"
+: > "${GH_LOG}"
 cat > "${FAKE_BIN}/gh" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\$@" > "${GH_ARGS_LOG}"
-echo "https://github.com/example/repo/pull/99"
+set -euo pipefail
+printf '%s\n' "\$*" >> "${GH_LOG}"
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "list" ]; then
+  if [ -f "${GH_STATE}" ]; then
+    echo "https://github.com/example/repo/pull/99"
+  fi
+  exit 0
+fi
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "create" ]; then
+  : > "${GH_STATE}"
+  echo "https://github.com/example/repo/pull/99"
+  exit 0
+fi
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "edit" ]; then
+  exit 0
+fi
+echo "unexpected gh args: \$*" >&2
+exit 1
 EOF
 chmod +x "${FAKE_BIN}/gh"
 
-OUT_PR_OPEN="${CASE_PR}/out_pr_open.txt"
-: > "${OUT_PR_OPEN}"
+# 4a. First --open-pr calls gh pr create
+OUT_PR_OPEN1="${CASE_PR}/out_pr_open1.txt"
+: > "${OUT_PR_OPEN1}"
 (
   cd "${CASE_PR}/work"
   env PATH="${FAKE_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
-    PR_HEAD="${PR_BRANCH}" PR_COMMIT="${PR_COMMIT}" CLEAN_SUBDIR="inbox/gdrive" \
-    GITHUB_REF_NAME=main GITHUB_RUN_ID=424242 \
-    GITHUB_OUTPUT="${OUT_PR_OPEN}" GITHUB_STEP_SUMMARY="${SUM_PR}" \
+    PR_HEAD="${PR_BRANCH}" PR_BASE="main" PR_COMMIT="${PR_COMMIT1}" CLEAN_SUBDIR="inbox/gdrive" \
+    GITHUB_RUN_ID=101 GITHUB_OUTPUT="${OUT_PR_OPEN1}" GITHUB_STEP_SUMMARY="${SUM_PR}" \
     bash "${DELIVER_SH}" --open-pr
 )
-if [ "$(get_out "${OUT_PR_OPEN}" pr_url)" != "https://github.com/example/repo/pull/99" ]; then
-  echo "::error::[FAIL] --open-pr did not emit expected pr_url"
+[ "$(get_out "${OUT_PR_OPEN1}" pr_url)" = "https://github.com/example/repo/pull/99" ]
+grep -q '^pr create ' "${GH_LOG}"
+grep -q "https://github.com/example/repo/pull/99" "${SUM_PR}"
+
+# 4b. Second run on main with IDENTICAL content skips push and avoids duplicate PR
+git -C "${CASE_PR}/work" checkout -q main
+OUT_PR2="${CASE_PR}/out_pr2.txt"
+: > "${OUT_PR2}"
+(
+  cd "${CASE_PR}/work"
+  env STAGE_DIR="${CASE_PR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=36 GITHUB_RUN_ID=102 \
+    GITHUB_OUTPUT="${OUT_PR2}" bash "${DELIVER_SH}"
+)
+if [ "$(get_out "${OUT_PR2}" has_changes)" != "false" ]; then
+  echo "::error::[FAIL] identical PR tree must emit has_changes=false"
   exit 1
 fi
-grep -q '^--base$' "${GH_ARGS_LOG}"
-grep -q "^${PR_BRANCH}$" "${GH_ARGS_LOG}"
-grep -q "https://github.com/example/repo/pull/99" "${SUM_PR}"
-echo "[PASS] pr-mode-branch-push-and-open-pr"
+if [ "$(get_out "${OUT_PR2}" delivered_branch)" != "sync/gdrive" ]; then
+  echo "::error::[FAIL] identical PR tree should report matched PR branch"
+  exit 1
+fi
 
-# --- 4b. --open-pr emits actionable guidance on Actions PR permission denial ---
+# 4c. Third run on main with UPDATED content force-with-lease updates branch and edits existing PR
+git -C "${CASE_PR}/work" checkout -q main
+printf 'pr file v2 updated\n' > "${CASE_PR}/stage/pr_note.md"
+OUT_PR3="${CASE_PR}/out_pr3.txt"
+: > "${OUT_PR3}"
+(
+  cd "${CASE_PR}/work"
+  env STAGE_DIR="${CASE_PR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=44 GITHUB_RUN_ID=103 \
+    GITHUB_OUTPUT="${OUT_PR3}" bash "${DELIVER_SH}"
+)
+[ "$(get_out "${OUT_PR3}" has_changes)" = "true" ]
+PR_COMMIT3="$(get_out "${OUT_PR3}" commit_sha)"
+[ "${PR_COMMIT3}" != "${PR_COMMIT1}" ]
+if ! git --git-dir="${CASE_PR}/remote.git" show "${PR_BRANCH}:inbox/gdrive/pr_note.md" | grep -q 'v2 updated'; then
+  echo "::error::[FAIL] updated PR branch missing v2 content"
+  exit 1
+fi
+
+OUT_PR_OPEN3="${CASE_PR}/out_pr_open3.txt"
+: > "${OUT_PR_OPEN3}"
+(
+  cd "${CASE_PR}/work"
+  env PATH="${FAKE_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="${PR_BRANCH}" PR_BASE="main" PR_COMMIT="${PR_COMMIT3}" CLEAN_SUBDIR="inbox/gdrive" \
+    GITHUB_RUN_ID=103 GITHUB_OUTPUT="${OUT_PR_OPEN3}" \
+    bash "${DELIVER_SH}" --open-pr
+)
+[ "$(get_out "${OUT_PR_OPEN3}" pr_url)" = "https://github.com/example/repo/pull/99" ]
+if [ "$(grep -c '^pr create ' "${GH_LOG}")" != "1" ]; then
+  echo "::error::[FAIL] expected exactly 1 gh pr create call, got: $(cat "${GH_LOG}")"
+  exit 1
+fi
+if [ "$(grep -c '^pr edit ' "${GH_LOG}")" != "1" ]; then
+  echo "::error::[FAIL] expected exactly 1 gh pr edit call, got: $(cat "${GH_LOG}")"
+  exit 1
+fi
+echo "[PASS] pr-mode-idempotent-branch-reuse-and-update"
+
+# --- 4d. --open-pr emits PR_PERMISSION_DENIED and actionable guidance on Actions denial ---
 cat > "${FAKE_BIN}/gh" <<'EOF'
 #!/usr/bin/env bash
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "list" ]; then
+  exit 0
+fi
 echo "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)" >&2
 exit 1
 EOF
 chmod +x "${FAKE_BIN}/gh"
 
+OUT_PR_DENY="${CASE_PR}/out_pr_deny.txt"
+: > "${OUT_PR_DENY}"
 if PR_DENY_LOG="$(
   cd "${CASE_PR}/work"
   env PATH="${FAKE_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
-    PR_HEAD="${PR_BRANCH}" PR_COMMIT="${PR_COMMIT}" CLEAN_SUBDIR="inbox/gdrive" \
-    GITHUB_REF_NAME=main GITHUB_RUN_ID=424242 \
-    bash "${DELIVER_SH}" --open-pr 2>&1
+    PR_HEAD="${PR_BRANCH}" PR_BASE="main" PR_COMMIT="${PR_COMMIT3}" CLEAN_SUBDIR="inbox/gdrive" \
+    GITHUB_OUTPUT="${OUT_PR_DENY}" bash "${DELIVER_SH}" --open-pr 2>&1
 )"; then
   echo "::error::[FAIL] --open-pr should have failed on permission denial"
   exit 1
 fi
+[ "$(get_out "${OUT_PR_DENY}" error_code)" = "PR_PERMISSION_DENIED" ]
 if ! printf '%s' "${PR_DENY_LOG}" | grep -q 'Allow GitHub Actions to create and approve pull requests'; then
   echo "::error::[FAIL] --open-pr missing actionable PR permission hint: ${PR_DENY_LOG}"
   exit 1
 fi
-if ! printf '%s' "${PR_DENY_LOG}" | grep -q "${PR_BRANCH}"; then
-  echo "::error::[FAIL] --open-pr permission hint did not mention pushed branch ${PR_BRANCH}: ${PR_DENY_LOG}"
+echo "[PASS] pr-mode-permission-denied-actionable-hint"
+
+# --- 4e. Custom pr_branch cannot equal base branch ---
+git -C "${CASE_PR}/work" checkout -q main
+OUT_PR_SAME="${CASE_PR}/out_pr_same.txt"
+: > "${OUT_PR_SAME}"
+if (
+  cd "${CASE_PR}/work"
+  env STAGE_DIR="${CASE_PR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr PR_BRANCH=main STAGED_COUNT=5 STAGED_BYTES=44 \
+    GITHUB_OUTPUT="${OUT_PR_SAME}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] pr_branch equal to base branch should fail"
   exit 1
 fi
-echo "[PASS] pr-mode-permission-denied-actionable-hint"
+[ "$(get_out "${OUT_PR_SAME}" error_code)" = "BRANCH_SAFETY_ERROR" ]
+echo "[PASS] pr-mode-rejects-pr-branch-equal-base"
 
 # --- 5. .gitignore silent drop detection (redacted vs debug, tracked file not miscounted) ---
 CASE_IGN="$(setup_repo ignore)"
@@ -535,7 +660,7 @@ if [ -e "${CASE_SPACE}/work/inbox/gdrive/${SPACE_NAME}" ]; then
 fi
 echo "[PASS] rsync-delete-preserves-leading-space"
 
-# --- 7. Branch safety: checked-out branch wins over GITHUB_REF_NAME; mismatch/detached/merge rejected ---
+# --- 7. Branch safety: checked-out branch wins; mismatch, detached (direct AND pr), and merge rejected ---
 CASE_BR="$(setup_repo branch)"
 git -C "${CASE_BR}/work" checkout -q -b feature/real
 git -C "${CASE_BR}/work" push -q -u origin feature/real
@@ -566,22 +691,27 @@ if (
   exit 1
 fi
 git -C "${CASE_BR}/work" checkout -q --detach HEAD
+OUT_DET="${CASE_BR}/out_det.txt"
+: > "${OUT_DET}"
 if (
   cd "${CASE_BR}/work"
   env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
-    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 bash "${DELIVER_SH}"
-) >/dev/null 2>&1; then
-  echo "::error::[FAIL] detached HEAD without target_branch should fail closed"
-  exit 1
-fi
-if (
-  cd "${CASE_BR}/work"
-  env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
-    PUSH_MODE=direct TARGET_BRANCH=main STAGED_COUNT=5 STAGED_BYTES=40 bash "${DELIVER_SH}"
+    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 GITHUB_OUTPUT="${OUT_DET}" bash "${DELIVER_SH}"
 ) >/dev/null 2>&1; then
   echo "::error::[FAIL] detached HEAD in direct mode should fail closed"
   exit 1
 fi
+[ "$(get_out "${OUT_DET}" error_code)" = "BRANCH_SAFETY_ERROR" ]
+: > "${OUT_DET}"
+if (
+  cd "${CASE_BR}/work"
+  env STAGE_DIR="${CASE_BR}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr TARGET_BRANCH=main STAGED_COUNT=5 STAGED_BYTES=40 GITHUB_OUTPUT="${OUT_DET}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] detached HEAD in pr mode with target_branch should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_DET}" error_code)" = "BRANCH_SAFETY_ERROR" ]
 git -C "${CASE_BR}/work" checkout -q -b 123/merge
 if (
   cd "${CASE_BR}/work"
@@ -591,9 +721,9 @@ if (
   echo "::error::[FAIL] synthetic merge ref 123/merge should fail closed"
   exit 1
 fi
-echo "[PASS] branch-safety-checked-out-mismatch-detached-merge"
+echo "[PASS] branch-safety-checked-out-mismatch-detached-pr-merge"
 
-# --- 8. Permanent (non-race) push rejection fails immediately on attempt 1 without retrying ---
+# --- 8. Permanent (non-race) push rejection fails immediately on attempt 1 with PUSH_PERMANENT_ERROR ---
 CASE_PERM="$(setup_repo permfail)"
 PERM_BIN="${CASE_PERM}/perm_bin"
 PERM_COUNT="${CASE_PERM}/push_count"
@@ -615,15 +745,18 @@ chmod +x "${PERM_BIN}/git"
 
 cp -r "${CASE_PERM}/work/inbox/gdrive/." "${CASE_PERM}/stage/"
 printf 'blocked\n' > "${CASE_PERM}/stage/blocked.md"
+OUT_PERM="${CASE_PERM}/out_perm.txt"
+: > "${OUT_PERM}"
 if PERM_LOG="$(
   cd "${CASE_PERM}/work"
   env PATH="${PERM_BIN}:${PATH}" STAGE_DIR="${CASE_PERM}/stage" IS_ROOT_TARGET=false \
     CLEAN_SUBDIR="inbox/gdrive" PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=45 \
-    bash "${DELIVER_SH}" 2>&1
+    GITHUB_OUTPUT="${OUT_PERM}" bash "${DELIVER_SH}" 2>&1
 )"; then
   echo "::error::[FAIL] permanent push rejection should fail"
   exit 1
 fi
+[ "$(get_out "${OUT_PERM}" error_code)" = "PUSH_PERMANENT_ERROR" ]
 if [ "$(cat "${PERM_COUNT}")" != "1" ]; then
   echo "::error::[FAIL] permanent rejection retried $(cat "${PERM_COUNT}") times instead of failing on attempt 1"
   exit 1

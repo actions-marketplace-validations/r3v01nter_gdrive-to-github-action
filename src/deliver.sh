@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Deliver staged files into the repository using two-phase snapshot mirror deletion,
-# rsync, .gitignore loss detection, git commit/push (direct with smart retry or PR
-# branch), optional HTTPS token auth (compatible with persist-credentials: false),
-# Step Summary reporting, and optional PR creation.
+# rsync, .gitignore loss detection, git commit/push (direct with smart retry or
+# idempotent PR branch reuse), optional HTTPS token auth (compatible with
+# persist-credentials: false), safe Step Summary reporting, and PR create/update.
 
 ASKPASS_FILE=""
 cleanup_askpass() {
@@ -24,6 +24,55 @@ emit_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf '%s=%s\n' "${key}" "${value}" >> "${GITHUB_OUTPUT}"
   fi
+}
+
+fail_with() {
+  local code="$1"
+  local msg="$2"
+  emit_output "error_code" "${code}"
+  echo "::error::${msg}"
+  exit 1
+}
+
+safe_log_lines() {
+  python3 -c '
+import re, sys
+for raw in sys.stdin:
+    line = raw.rstrip("\r\n")
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", line)
+    if cleaned.startswith("::"):
+        cleaned = "\\" + cleaned
+    print(cleaned)
+'
+}
+
+derive_pr_branch() {
+  local is_root="$1"
+  local subdir="$2"
+  python3 - "${is_root}" "${subdir}" << 'PYPRBR'
+import hashlib
+import re
+import sys
+
+is_root = sys.argv[1] == "true"
+subdir = sys.argv[2]
+
+if is_root:
+    print("sync/gdrive-root")
+    sys.exit(0)
+if subdir == "inbox/gdrive":
+    print("sync/gdrive")
+    sys.exit(0)
+
+slug = re.sub(r"[^a-z0-9_-]+", "-", subdir.lower()).strip("-_.")
+digest = hashlib.sha256(subdir.encode("utf-8")).hexdigest()[:8]
+if not slug:
+    print(f"sync/gdrive-{digest}")
+elif slug == subdir.lower().replace("/", "-") and len(slug) <= 48:
+    print(f"sync/gdrive-{slug}")
+else:
+    print(f"sync/gdrive-{slug[:40].rstrip('-_.')}-{digest}")
+PYPRBR
 }
 
 git_with_auth() {
@@ -61,33 +110,58 @@ ASKPASS
   fi
 }
 
+handle_gh_error() {
+  local action_desc="$1"
+  local err_msg="$2"
+  if printf '%s' "${err_msg}" | grep -qi 'not permitted to create or approve pull requests'; then
+    fail_with "PR_PERMISSION_DENIED" "Branch '${PR_HEAD}' has been pushed to remote, but GitHub Actions is not allowed to create Pull Requests in this repository. Enable 'Allow GitHub Actions to create and approve pull requests' under Settings → Actions → General → Workflow permissions (or switch to push_mode: direct)."
+  fi
+  fail_with "PR_ERROR" "Failed to ${action_desc} for branch '${PR_HEAD}': ${err_msg}"
+}
+
 open_pr() {
   if [ -z "${GH_TOKEN:-}" ]; then
-    echo "::error::GH_TOKEN is required to open a Pull Request."
-    exit 1
+    fail_with "INVALID_INPUT" "GH_TOKEN is required to open a Pull Request."
   fi
   local pr_base="${PR_BASE:-${GITHUB_REF_NAME:-}}"
   if [ -z "${PR_HEAD:-}" ] || [ -z "${PR_COMMIT:-}" ] || [ -z "${pr_base}" ]; then
-    echo "::error::PR_HEAD, PR_COMMIT, and PR_BASE (or GITHUB_REF_NAME) must be set for --open-pr."
-    exit 1
+    fail_with "INVALID_INPUT" "PR_HEAD, PR_COMMIT, and PR_BASE (or GITHUB_REF_NAME) must be set for --open-pr."
   fi
   local display_target="${CLEAN_SUBDIR:-.}"
   local pr_title="chore(sync): Google Drive delivery (${PR_COMMIT})"
   local pr_body="Automated sync from Google Drive (run \`${GITHUB_RUN_ID:-local}\`, commit \`${PR_COMMIT}\`, target \`${display_target}\`). Review before merging."
-  local pr_url err_file err_msg
+  local pr_url existing_url err_file err_msg
+
   err_file="$(mktemp)"
-  if ! pr_url="$(gh pr create --base "${pr_base}" --head "${PR_HEAD}" --title "${pr_title}" --body "${pr_body}" 2>"${err_file}")"; then
+  if ! existing_url="$(gh pr list --base "${pr_base}" --head "${PR_HEAD}" --state open --json url --jq '.[0].url // ""' 2>"${err_file}")"; then
     err_msg="$(cat "${err_file}")"
     rm -f "${err_file}"
-    if printf '%s' "${err_msg}" | grep -qi 'not permitted to create or approve pull requests'; then
-      echo "::error::Branch '${PR_HEAD}' has been pushed to remote, but GitHub Actions is not allowed to create Pull Requests in this repository. Enable 'Allow GitHub Actions to create and approve pull requests' under Settings → Actions → General → Workflow permissions (or switch to push_mode: direct)."
-    else
-      echo "::error::Failed to create Pull Request for branch '${PR_HEAD}': ${err_msg}"
-    fi
-    exit 1
+    handle_gh_error "list open Pull Requests" "${err_msg}"
   fi
   rm -f "${err_file}"
-  echo "[INFO] Created PR: ${pr_url}"
+
+  existing_url="$(printf '%s' "${existing_url}" | tr -d '[:space:]')"
+  if [ -n "${existing_url}" ]; then
+    err_file="$(mktemp)"
+    if ! gh pr edit "${existing_url}" --title "${pr_title}" --body "${pr_body}" >/dev/null 2>"${err_file}"; then
+      err_msg="$(cat "${err_file}")"
+      rm -f "${err_file}"
+      handle_gh_error "update existing Pull Request" "${err_msg}"
+    fi
+    rm -f "${err_file}"
+    pr_url="${existing_url}"
+    echo "[INFO] Updated existing PR: ${pr_url}"
+  else
+    err_file="$(mktemp)"
+    if ! pr_url="$(gh pr create --base "${pr_base}" --head "${PR_HEAD}" --title "${pr_title}" --body "${pr_body}" 2>"${err_file}")"; then
+      err_msg="$(cat "${err_file}")"
+      rm -f "${err_file}"
+      handle_gh_error "create Pull Request" "${err_msg}"
+    fi
+    rm -f "${err_file}"
+    echo "[INFO] Created PR: ${pr_url}"
+  fi
+
   emit_output "pr_url" "${pr_url}"
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
@@ -116,56 +190,56 @@ EXPECTED_DELETE_HASH="${EXPECTED_DELETE_HASH:-}"
 MAX_AGE="${MAX_AGE:-}"
 PUSH_MODE="${PUSH_MODE:-direct}"
 TARGET_BRANCH="${TARGET_BRANCH:-}"
+PR_BRANCH="${PR_BRANCH:-}"
 STAGED_COUNT="${STAGED_COUNT:-0}"
 STAGED_BYTES="${STAGED_BYTES:-0}"
 IS_PRIVATE_REPO="${IS_PRIVATE_REPO:-false}"
 
 if [ ! -d "${STAGE_DIR}" ]; then
-  echo "::error::Staging directory does not exist: ${STAGE_DIR}"
-  exit 1
+  fail_with "INVALID_INPUT" "Staging directory does not exist: ${STAGE_DIR}"
 fi
 if ! command -v rsync >/dev/null 2>&1; then
-  echo "::error::rsync is required."
-  exit 1
+  fail_with "INVALID_INPUT" "rsync is required."
 fi
 
 # Resolve actual checked-out branch instead of blindly trusting GITHUB_REF_NAME.
 CHECKED_OUT_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
 if [ -n "${TARGET_BRANCH}" ]; then
   if [[ "${TARGET_BRANCH}" == -* || "${TARGET_BRANCH}" == */merge || "${TARGET_BRANCH}" == *..* ]] || ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
-    echo "::error::Invalid target_branch='${TARGET_BRANCH}'."
-    exit 1
+    fail_with "BRANCH_SAFETY_ERROR" "Invalid target_branch='${TARGET_BRANCH}'."
   fi
 fi
 
+# Refuse detached HEAD in BOTH direct and pr modes to prevent stale-base commits or poison PRs.
 if [ -z "${CHECKED_OUT_BRANCH}" ]; then
-  if [ -z "${TARGET_BRANCH}" ]; then
-    echo "::error::Repository is in detached HEAD state and no target_branch was specified. Aborting fail-closed."
-    exit 1
+  fail_with "BRANCH_SAFETY_ERROR" "Repository is in detached HEAD state. Check out a branch explicitly before syncing (refused in both direct and pr modes)."
+fi
+if [[ "${CHECKED_OUT_BRANCH}" == */merge ]]; then
+  fail_with "BRANCH_SAFETY_ERROR" "Refusing to sync onto synthetic merge ref '${CHECKED_OUT_BRANCH}'."
+fi
+if [ -n "${TARGET_BRANCH}" ] && [ "${CHECKED_OUT_BRANCH}" != "${TARGET_BRANCH}" ]; then
+  fail_with "BRANCH_SAFETY_ERROR" "Checked-out branch '${CHECKED_OUT_BRANCH}' does not match target_branch '${TARGET_BRANCH}'. Aborting to avoid pushing to the wrong branch."
+fi
+BASE_BRANCH="${CHECKED_OUT_BRANCH}"
+
+if [ "${PUSH_MODE}" = "pr" ]; then
+  PR_BRANCH="$(printf '%s' "${PR_BRANCH}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  if [ -z "${PR_BRANCH}" ]; then
+    PR_BRANCH="$(derive_pr_branch "${IS_ROOT_TARGET}" "${CLEAN_SUBDIR}")"
   fi
-  if [ "${PUSH_MODE}" = "direct" ]; then
-    echo "::error::Repository is in detached HEAD state; cannot push in direct mode. Check out '${TARGET_BRANCH}' or use push_mode: pr."
-    exit 1
+  if [[ "${PR_BRANCH}" == -* || "${PR_BRANCH}" == */merge || "${PR_BRANCH}" == *..* ]] || ! git check-ref-format --branch "${PR_BRANCH}" >/dev/null 2>&1; then
+    fail_with "BRANCH_SAFETY_ERROR" "Invalid pr_branch='${PR_BRANCH}'."
   fi
-  BASE_BRANCH="${TARGET_BRANCH}"
-else
-  if [[ "${CHECKED_OUT_BRANCH}" == */merge ]]; then
-    echo "::error::Refusing to sync onto synthetic merge ref '${CHECKED_OUT_BRANCH}'."
-    exit 1
+  if [ "${PR_BRANCH}" = "${BASE_BRANCH}" ]; then
+    fail_with "BRANCH_SAFETY_ERROR" "pr_branch ('${PR_BRANCH}') must differ from base branch '${BASE_BRANCH}'."
   fi
-  if [ -n "${TARGET_BRANCH}" ] && [ "${CHECKED_OUT_BRANCH}" != "${TARGET_BRANCH}" ]; then
-    echo "::error::Checked-out branch '${CHECKED_OUT_BRANCH}' does not match target_branch '${TARGET_BRANCH}'. Aborting to avoid pushing to the wrong branch."
-    exit 1
-  fi
-  BASE_BRANCH="${CHECKED_OUT_BRANCH}"
 fi
 
 if [ "${IS_ROOT_TARGET}" = "true" ]; then
   TARGET_DIR="."
 else
   if [ -z "${CLEAN_SUBDIR}" ]; then
-    echo "::error::CLEAN_SUBDIR must be set when IS_ROOT_TARGET=false."
-    exit 1
+    fail_with "INVALID_INPUT" "CLEAN_SUBDIR must be set when IS_ROOT_TARGET=false."
   fi
   TARGET_DIR="./${CLEAN_SUBDIR}"
 fi
@@ -174,8 +248,7 @@ REPO_REAL="$(realpath .)"
 mkdir -p "${TARGET_DIR}"
 TARGET_REAL="$(realpath "${TARGET_DIR}")"
 if [ "${TARGET_REAL}" != "${REPO_REAL}" ] && [[ "${TARGET_REAL}" != "${REPO_REAL}/"* ]]; then
-  echo "::error::Target directory escapes repository root."
-  exit 1
+  fail_with "INVALID_INPUT" "Target directory escapes repository root."
 fi
 
 PUSH_START="$(date +%s)"
@@ -185,12 +258,10 @@ CONFIRM_TOKEN=""
 
 if [ "${MIRROR_DELETE}" = "true" ]; then
   if [ "${IS_ROOT_TARGET}" = "true" ]; then
-    echo "::error::mirror_delete=true is forbidden for repository root."
-    exit 1
+    fail_with "INVALID_INPUT" "mirror_delete=true is forbidden for repository root."
   fi
   if [ "${STAGED_COUNT}" -eq 0 ]; then
-    echo "::error::mirror_delete=true refused because staged file count is 0 (safety guard against wiping target directory)."
-    exit 1
+    fail_with "INVALID_INPUT" "mirror_delete=true refused because staged file count is 0 (safety guard against wiping target directory)."
   fi
 
   DRY_RUN_OUT="$(LC_ALL=C.UTF-8 rsync -an --delete --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/")"
@@ -210,7 +281,7 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
 
   if [ "${DEBUG_LISTING}" = "true" ] && [ "${DELETE_COUNT}" -gt 0 ]; then
     echo "[DEBUG] Planned deletions:"
-    printf '%s\n' "${DELETE_LIST}"
+    printf '%s\n' "${DELETE_LIST}" | safe_log_lines
   fi
 
   if [ "${MIRROR_DELETE_MODE}" = "PREVIEW" ]; then
@@ -241,12 +312,25 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
             echo ""
             echo "<details><summary>Planned deletion list (${DELETE_COUNT} item(s), sorted)</summary>"
             echo ""
-            echo '```text'
-            printf '%s\n' "${DELETE_LIST}" | head -n 500
-            if [ "${DELETE_COUNT}" -gt 500 ]; then
-              echo "... (truncated; showing first 500 of ${DELETE_COUNT})"
-            fi
-            echo '```'
+            printf '%s\n' "${DELETE_LIST}" | python3 - "${DELETE_COUNT}" << 'PYDEL'
+import re
+import sys
+
+total = int(sys.argv[1])
+lines = [
+    re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", raw.rstrip("\r\n"))
+    for raw in sys.stdin
+]
+shown = lines[:500]
+max_tildes = max((len(m.group(0)) for s in shown for m in re.finditer(r"~+", s)), default=0)
+fence = "~" * max(4, max_tildes + 1)
+print(f"{fence}text")
+for s in shown:
+    print(s)
+if total > 500:
+    print(f"... (truncated; showing first 500 of {total})")
+print(fence)
+PYDEL
             echo "</details>"
           else
             echo "> Privacy guard: Filenames are redacted on public repositories when \`debug_listing=false\`. Re-run PREVIEW with \`debug_listing=true\` only if every filename is safe to expose publicly."
@@ -258,8 +342,7 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
   fi
 
   if [ "${DELETE_COUNT}" != "${EXPECTED_DELETE_COUNT}" ] || [ "${DELETE_HASH16}" != "${EXPECTED_DELETE_HASH}" ]; then
-    echo "::error::Snapshot mismatch: live=${CONFIRM_TOKEN} != expected=DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}. Aborting with zero deletions."
-    exit 1
+    fail_with "SNAPSHOT_MISMATCH" "Snapshot mismatch: live=${CONFIRM_TOKEN} != expected=DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}. Aborting with zero deletions."
   fi
   LC_ALL=C.UTF-8 rsync -a --delete --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
 else
@@ -271,6 +354,7 @@ fi
 # Detect staged files silently dropped by .gitignore (excludes already-tracked files).
 IGNORED_COUNT="$(python3 - "${STAGE_DIR}" "${IS_ROOT_TARGET}" "${CLEAN_SUBDIR}" "${DEBUG_LISTING}" << 'PYIGNORE'
 import os
+import re
 import subprocess
 import sys
 
@@ -278,6 +362,12 @@ stage_dir = os.path.abspath(sys.argv[1])
 is_root = sys.argv[2] == "true"
 subdir = sys.argv[3]
 debug_listing = sys.argv[4].strip().lower() == "true"
+
+def safe_log_str(value: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+    if cleaned.startswith("::"):
+        cleaned = "\\" + cleaned
+    return cleaned
 
 repo_paths = []
 for dirpath, dirnames, filenames in os.walk(stage_dir):
@@ -313,7 +403,7 @@ if ignored:
     )
     if debug_listing:
         for p in ignored[:200]:
-            sys.stderr.write(f"  - ignored: {p}\n")
+            sys.stderr.write(f"  - ignored: {safe_log_str(p)}\n")
         if len(ignored) > 200:
             sys.stderr.write(f"  ... ({len(ignored) - 200} more)\n")
 print(len(ignored))
@@ -336,16 +426,25 @@ if git diff --cached --quiet; then
   echo "No changes detected after syncing from Google Drive. Skipping commit and push."
   emit_output "has_changes" "false"
 else
-  if [ -n "${CUSTOM_COMMIT_MSG:-}" ]; then
-    COMMIT_MSG="${CUSTOM_COMMIT_MSG}"
+  TRIMMED_MSG="$(python3 - << 'PYMSG'
+import os, sys
+raw = os.environ.get("CUSTOM_COMMIT_MSG", "")
+if "\x00" in raw:
+    sys.exit(2)
+sys.stdout.write(raw.strip())
+PYMSG
+  )" || fail_with "INVALID_INPUT" "commit_message must not contain NUL bytes."
+
+  if [ -n "${TRIMMED_MSG}" ]; then
+    COMMIT_MSG="${TRIMMED_MSG}"
   else
     UTC_TS="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     COMMIT_MSG="chore(sync): sync deliverables from Google Drive (${UTC_TS})"
   fi
 
   if [ "${PUSH_MODE}" = "pr" ]; then
-    DELIVERED_BRANCH="sync/gdrive-$(date -u '+%Y%m%d-%H%M%S')-${GITHUB_RUN_ID:-0}"
-    git checkout -b "${DELIVERED_BRANCH}"
+    DELIVERED_BRANCH="${PR_BRANCH}"
+    git checkout -B "${DELIVERED_BRANCH}"
   fi
 
   if [ "${DEBUG_LISTING}" = "true" ]; then
@@ -358,15 +457,15 @@ else
     MAX_PUSH_ATTEMPTS=3
     PUSH_OK=false
     for ((attempt = 1; attempt <= MAX_PUSH_ATTEMPTS; attempt++)); do
-      git_with_auth fetch origin "${BASE_BRANCH}" --depth=10
+      git_with_auth fetch origin --depth=10 "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
       if ! git rebase "origin/${BASE_BRANCH}"; then
         git rebase --abort || true
         echo "[INFO] Shallow rebase failed; fetching full history for retry..."
-        git_with_auth fetch origin "${BASE_BRANCH}" --unshallow || git_with_auth fetch origin "${BASE_BRANCH}"
+        git_with_auth fetch origin --unshallow "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}" \
+          || git_with_auth fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
         if ! git rebase "origin/${BASE_BRANCH}"; then
           git rebase --abort || true
-          echo "::error::Git rebase conflict with remote branch ${BASE_BRANCH}. Please resolve locally and re-run."
-          exit 1
+          fail_with "REBASE_CONFLICT" "Git rebase conflict with remote branch ${BASE_BRANCH}. Please resolve locally and re-run."
         fi
       fi
 
@@ -380,36 +479,81 @@ else
       rm -f "${PUSH_ERR_FILE}"
 
       if printf '%s' "${PUSH_ERR_MSG}" | grep -Eqi 'protected branch|GH006|GH009|GH013|rule violations|push protection|permission|403|Authentication failed|denied to'; then
-        echo "::error::Push failed with a non-retryable error: ${PUSH_ERR_MSG}"
-        exit 1
+        fail_with "PUSH_PERMANENT_ERROR" "Push failed with a non-retryable error: ${PUSH_ERR_MSG}"
       fi
       if ! printf '%s' "${PUSH_ERR_MSG}" | grep -Eqi 'non-fast-forward|fetch first|rejected'; then
-        echo "::error::Push failed with a non-retryable error: ${PUSH_ERR_MSG}"
-        exit 1
+        fail_with "PUSH_PERMANENT_ERROR" "Push failed with a non-retryable error: ${PUSH_ERR_MSG}"
       fi
       if [ "${attempt}" -lt "${MAX_PUSH_ATTEMPTS}" ]; then
         echo "[INFO] Push rejected due to concurrent remote update (attempt ${attempt}/${MAX_PUSH_ATTEMPTS}); re-fetching and rebasing before retry..."
       else
-        echo "::error::Failed to push to ${BASE_BRANCH} after ${MAX_PUSH_ATTEMPTS} attempts: ${PUSH_ERR_MSG}"
-        exit 1
+        fail_with "PUSH_PERMANENT_ERROR" "Failed to push to ${BASE_BRANCH} after ${MAX_PUSH_ATTEMPTS} attempts: ${PUSH_ERR_MSG}"
       fi
     done
     if [ "${PUSH_OK}" != "true" ]; then
-      echo "::error::Failed to push to ${BASE_BRANCH} after ${MAX_PUSH_ATTEMPTS} attempts."
-      exit 1
+      fail_with "PUSH_PERMANENT_ERROR" "Failed to push to ${BASE_BRANCH} after ${MAX_PUSH_ATTEMPTS} attempts."
     fi
-  else
-    git_with_auth push -q origin "HEAD:refs/heads/${DELIVERED_BRANCH}"
-  fi
 
-  COMMIT_SHA_OUT="$(git rev-parse --short HEAD)"
-  PUSH_END="$(date +%s)"
-  echo "[INFO] Pushed commit ${COMMIT_SHA_OUT} to ${DELIVERED_BRANCH} (mode=${PUSH_MODE})"
-  echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
-  emit_output "has_changes" "true"
-  emit_output "delivered_branch" "${DELIVERED_BRANCH}"
-  emit_output "base_branch" "${BASE_BRANCH}"
-  emit_output "commit_sha" "${COMMIT_SHA_OUT}"
+    COMMIT_SHA_OUT="$(git rev-parse --short HEAD)"
+    PUSH_END="$(date +%s)"
+    echo "[INFO] Pushed commit ${COMMIT_SHA_OUT} to ${DELIVERED_BRANCH} (mode=direct)"
+    echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
+    emit_output "has_changes" "true"
+    emit_output "delivered_branch" "${DELIVERED_BRANCH}"
+    emit_output "base_branch" "${BASE_BRANCH}"
+    emit_output "commit_sha" "${COMMIT_SHA_OUT}"
+  else
+    # Deterministic PR branch reuse prevents cron PR storms.
+    NEW_TREE="$(git rev-parse 'HEAD^{tree}')"
+    REMOTE_PR_SHA="$(git_with_auth ls-remote --heads origin "refs/heads/${DELIVERED_BRANCH}" | awk 'NR==1{print $1}' || true)"
+
+    if [ -n "${REMOTE_PR_SHA}" ]; then
+      git_with_auth fetch origin --depth=1 "+refs/heads/${DELIVERED_BRANCH}:refs/remotes/origin/${DELIVERED_BRANCH}"
+      REMOTE_PR_TREE="$(git rev-parse "refs/remotes/origin/${DELIVERED_BRANCH}^{tree}")"
+      if [ "${REMOTE_PR_TREE}" = "${NEW_TREE}" ]; then
+        COMMIT_SHA_OUT="$(git rev-parse --short "refs/remotes/origin/${DELIVERED_BRANCH}")"
+        PUSH_END="$(date +%s)"
+        echo "[INFO] Remote PR branch '${DELIVERED_BRANCH}' already matches tree ${NEW_TREE} (commit ${COMMIT_SHA_OUT}); skipping duplicate push and PR creation."
+        echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
+        emit_output "has_changes" "false"
+        emit_output "delivered_branch" "${DELIVERED_BRANCH}"
+        emit_output "base_branch" "${BASE_BRANCH}"
+        emit_output "commit_sha" "${COMMIT_SHA_OUT}"
+      else
+        PUSH_ERR_FILE="$(mktemp)"
+        if ! git_with_auth push -q --force-with-lease="refs/heads/${DELIVERED_BRANCH}:${REMOTE_PR_SHA}" origin "HEAD:refs/heads/${DELIVERED_BRANCH}" 2>"${PUSH_ERR_FILE}"; then
+          PUSH_ERR_MSG="$(cat "${PUSH_ERR_FILE}")"
+          rm -f "${PUSH_ERR_FILE}"
+          fail_with "PUSH_PERMANENT_ERROR" "Failed to update PR branch '${DELIVERED_BRANCH}' with --force-with-lease: ${PUSH_ERR_MSG}"
+        fi
+        rm -f "${PUSH_ERR_FILE}"
+        COMMIT_SHA_OUT="$(git rev-parse --short HEAD)"
+        PUSH_END="$(date +%s)"
+        echo "[INFO] Updated PR branch ${DELIVERED_BRANCH} to commit ${COMMIT_SHA_OUT} (mode=pr)"
+        echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
+        emit_output "has_changes" "true"
+        emit_output "delivered_branch" "${DELIVERED_BRANCH}"
+        emit_output "base_branch" "${BASE_BRANCH}"
+        emit_output "commit_sha" "${COMMIT_SHA_OUT}"
+      fi
+    else
+      PUSH_ERR_FILE="$(mktemp)"
+      if ! git_with_auth push -q origin "HEAD:refs/heads/${DELIVERED_BRANCH}" 2>"${PUSH_ERR_FILE}"; then
+        PUSH_ERR_MSG="$(cat "${PUSH_ERR_FILE}")"
+        rm -f "${PUSH_ERR_FILE}"
+        fail_with "PUSH_PERMANENT_ERROR" "Failed to push new PR branch '${DELIVERED_BRANCH}': ${PUSH_ERR_MSG}"
+      fi
+      rm -f "${PUSH_ERR_FILE}"
+      COMMIT_SHA_OUT="$(git rev-parse --short HEAD)"
+      PUSH_END="$(date +%s)"
+      echo "[INFO] Pushed new PR branch ${DELIVERED_BRANCH} at commit ${COMMIT_SHA_OUT} (mode=pr)"
+      echo "[TIMING] Push phase took $((PUSH_END - PUSH_START))s"
+      emit_output "has_changes" "true"
+      emit_output "delivered_branch" "${DELIVERED_BRANCH}"
+      emit_output "base_branch" "${BASE_BRANCH}"
+      emit_output "commit_sha" "${COMMIT_SHA_OUT}"
+    fi
+  fi
 fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

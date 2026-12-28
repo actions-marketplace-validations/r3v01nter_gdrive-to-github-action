@@ -9,7 +9,12 @@ on:
         type: string
         default: ""
       target_branch:
-        description: "Optional expected branch name (defaults to actual checked-out branch)."
+        description: "Optional target branch to check out and sync onto (defaults to triggering ref)."
+        required: false
+        type: string
+        default: ""
+      pr_branch:
+        description: "Optional deterministic branch name for push_mode='pr' (defaults to sync/gdrive or a deterministic slug per target_subdir)."
         required: false
         type: string
         default: ""
@@ -48,6 +53,11 @@ on:
         required: false
         type: boolean
         default: false
+      allow_agent_config_files:
+        description: "Allow AI agent rules and MCP config files (e.g. CLAUDE.md, AGENTS.md, .mcp.json, .cursor/) with a warning."
+        required: false
+        type: boolean
+        default: false
       mirror_delete:
         description: "High-risk: two-phase snapshot mirror delete (default false)."
         required: false
@@ -73,18 +83,21 @@ on:
         required: true
       GDRIVE_FOLDER_ID:
         required: true
+      GH_TOKEN:
+        description: "Optional custom PAT or App token (non-reserved name; falls back to built-in github.token)."
+        required: false
     outputs:
       has_changes:
         description: "'true' if a commit was created and pushed, otherwise 'false'."
         value: ${{ jobs.sync.outputs.has_changes }}
       delivered_branch:
-        description: "Branch name that received the commit (when has_changes='true')."
+        description: "Branch name that received the commit (when has_changes='true') or matched PR branch."
         value: ${{ jobs.sync.outputs.delivered_branch }}
       commit_sha:
-        description: "Short SHA of the delivered commit (when has_changes='true')."
+        description: "Short SHA of the delivered commit (when has_changes='true') or matching PR commit."
         value: ${{ jobs.sync.outputs.commit_sha }}
       pr_url:
-        description: "URL of the opened Pull Request (when push_mode='pr' and has_changes='true')."
+        description: "URL of the opened or updated Pull Request (when push_mode='pr' and has_changes='true')."
         value: ${{ jobs.sync.outputs.pr_url }}
       staged_count:
         description: "Number of staged files that passed guardrails."
@@ -101,6 +114,9 @@ on:
       delete_snapshot_token:
         description: "Two-phase deletion snapshot token (DELETE:<count>:<sha256_16>) when mirror_delete=true."
         value: ${{ jobs.sync.outputs.delete_snapshot_token }}
+      error_code:
+        description: "Machine-readable error code when a step fails closed (empty string on success)."
+        value: ${{ jobs.sync.outputs.error_code }}
 
 permissions:
   contents: write
@@ -126,24 +142,29 @@ jobs:
       ignored_count: ${{ steps.sync_action.outputs.ignored_count }}
       planned_deletions: ${{ steps.sync_action.outputs.planned_deletions }}
       delete_snapshot_token: ${{ steps.sync_action.outputs.delete_snapshot_token }}
+      error_code: ${{ steps.sync_action.outputs.error_code }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.target_branch }}
           fetch-depth: 10
+          persist-credentials: false
+          token: ${{ secrets.GH_TOKEN || github.token }}
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
       # so invoke this repository's root composite Action directly.
-      # Pinned to the frozen v1.0.0 runtime commit (action.yml and src/ are byte-for-byte identical
-      # to tag v1.0.0) for an end-to-end immutable supply chain.
+      # Pre-release: tracks @main while hardening is re-verified; two-step release commit will pin this
+      # ref to the frozen action.yml/src/ 40-char commit SHA before tagging v1.0.0.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@20e3d5e05971b3e90a243961ea38ee98d98c40e6 # v1.0.0
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
           target_subdir: ${{ inputs.target_subdir }}
           target_branch: ${{ inputs.target_branch }}
+          pr_branch: ${{ inputs.pr_branch }}
           unzip_archives: ${{ inputs.unzip_archives }}
           export_google_docs: ${{ inputs.export_google_docs }}
           google_docs_export_formats: ${{ inputs.google_docs_export_formats }}
@@ -151,7 +172,9 @@ jobs:
           commit_message: ${{ inputs.commit_message }}
           debug_listing: ${{ inputs.debug_listing }}
           skip_nested_zips: ${{ inputs.skip_nested_zips }}
+          allow_agent_config_files: ${{ inputs.allow_agent_config_files }}
           mirror_delete: ${{ inputs.mirror_delete }}
           confirm_mirror_delete: ${{ inputs.confirm_mirror_delete }}
           max_age: ${{ inputs.max_age }}
           exempt_github_token_sha256: ${{ inputs.exempt_github_token_sha256 }}
+          github_token: ${{ secrets.GH_TOKEN || github.token }}

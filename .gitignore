@@ -1,0 +1,31 @@
+# Sensitive configs & credentials
+.env
+.env.*
+auth.json
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+*.pfx
+*.p12
+*secret*.json
+*credential*.json
+*.token
+
+# OS & editor temporary files
+.DS_Store
+Thumbs.db
+Desktop.ini
+~$*
+*.tmp
+*.bak
+*.swp
+*~
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/

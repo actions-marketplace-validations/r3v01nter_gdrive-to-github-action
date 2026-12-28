@@ -1,0 +1,198 @@
+name: "Google Drive to GitHub Sync"
+description: "Sync Google Drive folders to GitHub with secret scans, safe unzip, Docs-to-MD export, snapshot delete, and PR mode."
+author: "r3v01nter"
+
+branding:
+  icon: "upload-cloud"
+  color: "blue"
+
+inputs:
+  gdrive_sa_json:
+    description: "Google Cloud Service Account JSON key (grant drive.readonly on the source folder only)."
+    required: true
+  gdrive_folder_id:
+    description: "Google Drive folder ID to pull from (10-128 URL-safe characters)."
+    required: true
+  target_subdir:
+    description: "Destination subdir in the repo (defaults to 'inbox/gdrive'; pass '.' or 'ROOT' for repo root)."
+    required: false
+    default: ""
+  unzip_archives:
+    description: "Safely extract .zip archives in the source folder and skip raw .zip files."
+    required: false
+    default: "true"
+  export_google_docs:
+    description: "Export native Google Docs/Sheets/Slides instead of skipping them."
+    required: false
+    default: "false"
+  google_docs_export_formats:
+    description: "Comma-separated rclone export formats when export_google_docs=true (first match per file type wins)."
+    required: false
+    default: "md,docx,xlsx,pptx,pdf"
+  push_mode:
+    description: "Delivery mode: 'direct' (push to current ref) or 'pr' (create branch and open Pull Request)."
+    required: false
+    default: "direct"
+  commit_message:
+    description: "Optional custom commit message (defaults to a UTC timestamped chore(sync) message)."
+    required: false
+    default: ""
+  debug_listing:
+    description: "Debug only: list filenames in logs and public preview summaries (default false)."
+    required: false
+    default: "false"
+  skip_nested_zips:
+    description: "Skip nested .zip archives inside ZIPs with a warning instead of failing (default false)."
+    required: false
+    default: "false"
+  mirror_delete:
+    description: "High-risk: two-phase snapshot mirror delete (default false; disallowed on repo root or with max_age)."
+    required: false
+    default: "false"
+  confirm_mirror_delete:
+    description: "Only when mirror_delete=true: empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_16>'."
+    required: false
+    default: ""
+  max_age:
+    description: "Optional rclone --max-age filter (e.g. 24h, 7d); incompatible with mirror_delete."
+    required: false
+    default: ""
+  exempt_github_token_sha256:
+    description: "Optional comma-separated 64-hex SHA256 allowlist solely for synthetic GITHUB_TOKEN test fixtures."
+    required: false
+    default: ""
+  github_token:
+    description: "Token used only to open a Pull Request when push_mode='pr'."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  has_changes:
+    description: "'true' if a commit was created and pushed, otherwise 'false'."
+    value: ${{ steps.deliver.outputs.has_changes }}
+  delivered_branch:
+    description: "Branch name that received the commit (when has_changes='true')."
+    value: ${{ steps.deliver.outputs.delivered_branch }}
+  commit_sha:
+    description: "Short SHA of the delivered commit (when has_changes='true')."
+    value: ${{ steps.deliver.outputs.commit_sha }}
+  pr_url:
+    description: "URL of the opened Pull Request (when push_mode='pr' and has_changes='true')."
+    value: ${{ steps.open_pr.outputs.pr_url }}
+  staged_count:
+    description: "Number of staged files that passed guardrails."
+    value: ${{ steps.guardrails.outputs.staged_count }}
+  staged_bytes:
+    description: "Total size in bytes of staged files that passed guardrails."
+    value: ${{ steps.guardrails.outputs.staged_bytes }}
+  planned_deletions:
+    description: "Planned deletion count when mirror_delete=true."
+    value: ${{ steps.deliver.outputs.planned_deletions }}
+  delete_snapshot_token:
+    description: "Two-phase deletion snapshot token (DELETE:<count>:<sha256_16>) when mirror_delete=true."
+    value: ${{ steps.deliver.outputs.delete_snapshot_token }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate inputs and normalize options
+      id: validate
+      shell: bash
+      env:
+        GDRIVE_SA_JSON: ${{ inputs.gdrive_sa_json }}
+        GDRIVE_FOLDER_ID: ${{ inputs.gdrive_folder_id }}
+        INPUT_TARGET_SUBDIR: ${{ inputs.target_subdir }}
+        RAW_UNZIP_ARCHIVES: ${{ inputs.unzip_archives }}
+        RAW_EXPORT_GOOGLE_DOCS: ${{ inputs.export_google_docs }}
+        RAW_EXPORT_FORMATS: ${{ inputs.google_docs_export_formats }}
+        RAW_DEBUG_LISTING: ${{ inputs.debug_listing }}
+        RAW_MIRROR_DELETE: ${{ inputs.mirror_delete }}
+        RAW_CONFIRM_MIRROR_DELETE: ${{ inputs.confirm_mirror_delete }}
+        RAW_MAX_AGE: ${{ inputs.max_age }}
+        RAW_PUSH_MODE: ${{ inputs.push_mode }}
+        RAW_SKIP_NESTED_ZIPS: ${{ inputs.skip_nested_zips }}
+        RAW_EXEMPT_GH_SHA256: ${{ inputs.exempt_github_token_sha256 }}
+      run: |
+        set -euo pipefail
+        echo "::group::Validate inputs and normalize options"
+        trap 'echo "::endgroup::"' EXIT
+        bash "${GITHUB_ACTION_PATH}/src/validate.sh"
+
+    - name: Install pinned rclone and pull from Google Drive
+      id: pull
+      shell: bash
+      env:
+        GDRIVE_SA_JSON: ${{ inputs.gdrive_sa_json }}
+        GDRIVE_FOLDER_ID: ${{ inputs.gdrive_folder_id }}
+        EXPORT_GOOGLE_DOCS: ${{ steps.validate.outputs.export_google_docs }}
+        GOOGLE_DOCS_EXPORT_FORMATS: ${{ steps.validate.outputs.google_docs_export_formats }}
+        DEBUG_LISTING: ${{ steps.validate.outputs.debug_listing }}
+        MAX_AGE: ${{ steps.validate.outputs.max_age }}
+      run: |
+        set -euo pipefail
+        echo "::group::Install pinned rclone and pull from Google Drive"
+        trap 'echo "::endgroup::"' EXIT
+        bash "${GITHUB_ACTION_PATH}/src/pull.sh"
+
+    - name: Extract ZIPs and run security guardrails
+      id: guardrails
+      shell: bash
+      env:
+        UNZIP_ARCHIVES: ${{ steps.validate.outputs.unzip_archives }}
+        DEBUG_LISTING: ${{ steps.validate.outputs.debug_listing }}
+        SKIP_NESTED_ZIPS: ${{ steps.validate.outputs.skip_nested_zips }}
+        CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
+        EXEMPT_GH_SHA256: ${{ steps.validate.outputs.exempt_gh_sha256 }}
+      run: |
+        set -euo pipefail
+        echo "::group::Extract ZIPs and run security guardrails"
+        trap 'echo "::endgroup::"' EXIT
+        python3 "${GITHUB_ACTION_PATH}/src/guardrails.py"
+
+    - name: Deliver files and push to GitHub
+      id: deliver
+      shell: bash
+      env:
+        IS_ROOT_TARGET: ${{ steps.validate.outputs.is_root_target }}
+        CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
+        UNZIP_ARCHIVES: ${{ steps.validate.outputs.unzip_archives }}
+        EXPORT_GOOGLE_DOCS: ${{ steps.validate.outputs.export_google_docs }}
+        GOOGLE_DOCS_EXPORT_FORMATS: ${{ steps.validate.outputs.google_docs_export_formats }}
+        DEBUG_LISTING: ${{ steps.validate.outputs.debug_listing }}
+        MIRROR_DELETE: ${{ steps.validate.outputs.mirror_delete }}
+        MIRROR_DELETE_MODE: ${{ steps.validate.outputs.mirror_delete_mode }}
+        EXPECTED_DELETE_COUNT: ${{ steps.validate.outputs.expected_delete_count }}
+        EXPECTED_DELETE_HASH: ${{ steps.validate.outputs.expected_delete_hash }}
+        MAX_AGE: ${{ steps.validate.outputs.max_age }}
+        PUSH_MODE: ${{ steps.validate.outputs.push_mode }}
+        CUSTOM_COMMIT_MSG: ${{ inputs.commit_message }}
+        STAGED_COUNT: ${{ steps.guardrails.outputs.staged_count }}
+        STAGED_BYTES: ${{ steps.guardrails.outputs.staged_bytes }}
+        IS_PRIVATE_REPO: ${{ github.event.repository.private || false }}
+      run: |
+        set -euo pipefail
+        echo "::group::Deliver files and push to GitHub"
+        trap 'echo "::endgroup::"' EXIT
+        bash "${GITHUB_ACTION_PATH}/src/deliver.sh"
+
+    - name: Open Pull Request (when push_mode=pr)
+      id: open_pr
+      if: steps.validate.outputs.push_mode == 'pr' && steps.deliver.outputs.has_changes == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        PR_HEAD: ${{ steps.deliver.outputs.delivered_branch }}
+        PR_COMMIT: ${{ steps.deliver.outputs.commit_sha }}
+        CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
+      run: |
+        set -euo pipefail
+        echo "::group::Open Pull Request"
+        trap 'echo "::endgroup::"' EXIT
+        bash "${GITHUB_ACTION_PATH}/src/deliver.sh" --open-pr
+
+    - name: Clean up temporary credentials and staging files
+      if: always()
+      shell: bash
+      run: |
+        rm -f "${RUNNER_TEMP}/gdrive-sa.json" "${RUNNER_TEMP}/rclone.conf"
+        rm -rf "${RUNNER_TEMP}/rclone-dl" "${RUNNER_TEMP}/rclone-bin" "${RUNNER_TEMP}/gdrive_raw" "${RUNNER_TEMP}/gdrive_stage"

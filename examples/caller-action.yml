@@ -1,0 +1,44 @@
+# Example: embed Google Drive to GitHub Sync as a step inside an existing workflow.
+name: Sync Drive and Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_subdir:
+        description: "Destination subdir (leave empty for inbox/gdrive, or '.' for repo root)"
+        required: false
+        default: "docs/inbox"
+        type: string
+  schedule:
+    - cron: "0 * * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+
+      - name: Sync from Google Drive
+        id: gdrive
+        # Replace @main with a pinned release tag (e.g. @v1.0.0) or full commit SHA in production.
+        uses: r3v01nter/Gdrive-to-Github-Action@main
+        with:
+          gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+          target_subdir: ${{ inputs.target_subdir || 'docs/inbox' }}
+          unzip_archives: true
+          export_google_docs: true
+          google_docs_export_formats: "md,docx,xlsx,pptx,pdf"
+          push_mode: pr
+
+      - name: Report outcome
+        if: steps.gdrive.outputs.has_changes == 'true'
+        run: echo "Synced ${{ steps.gdrive.outputs.staged_count }} files -> ${{ steps.gdrive.outputs.pr_url }}"

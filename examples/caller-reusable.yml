@@ -1,0 +1,50 @@
+# Example: ~35-line mobile-friendly manual trigger calling the reusable workflow wrapper.
+name: Sync from Google Drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_subdir:
+        description: "Destination subdir (blank uses TARGET_SUBDIR var or inbox/gdrive; '.' for root)"
+        required: false
+        default: ""
+        type: string
+      export_google_docs:
+        description: "Export Google Docs/Sheets/Slides (Docs default to Markdown)"
+        required: false
+        default: false
+        type: boolean
+      push_mode:
+        description: "Push directly or open a Pull Request"
+        required: false
+        default: "direct"
+        type: choice
+        options: [direct, pr]
+      mirror_delete:
+        description: "Two-phase snapshot mirror delete (run PREVIEW first)"
+        required: false
+        default: false
+        type: boolean
+      confirm_mirror_delete:
+        description: "Leave empty/PREVIEW first, then pass DELETE:<count>:<sha256_16>"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    # Replace @main with a pinned release tag (e.g. @v1.0.0) or full commit SHA in production.
+    uses: r3v01nter/Gdrive-to-Github-Action/.github/workflows/sync-reusable.yml@main
+    with:
+      target_subdir: ${{ inputs.target_subdir }}
+      export_google_docs: ${{ inputs.export_google_docs }}
+      push_mode: ${{ inputs.push_mode }}
+      mirror_delete: ${{ inputs.mirror_delete }}
+      confirm_mirror_delete: ${{ inputs.confirm_mirror_delete }}
+    secrets:
+      GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}

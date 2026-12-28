@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validate required secrets and normalize Action options.
+# Writes validated values to GITHUB_OUTPUT (when set) or prints them for CLI debugging.
+
+emit_output() {
+  local key="$1"
+  local value="$2"
+  if [[ "${value}" == *$'\n'* || "${value}" == *$'\r'* ]]; then
+    echo "::error::Internal validation error: output '${key}' contains newline characters."
+    exit 1
+  fi
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf '%s=%s\n' "${key}" "${value}" >> "${GITHUB_OUTPUT}"
+  else
+    printf '%s=%s\n' "${key}" "${value}"
+  fi
+}
+
+normalize_bool() {
+  local name="$1"
+  local raw="$2"
+  local default_val="$3"
+  local cleaned
+  cleaned="$(printf '%s' "${raw}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  if [ -z "${cleaned}" ]; then
+    cleaned="${default_val}"
+  fi
+  if [ "${cleaned}" != "true" ] && [ "${cleaned}" != "false" ]; then
+    echo "::error::Invalid boolean value for ${name}='${cleaned}' (expected 'true' or 'false')." >&2
+    exit 1
+  fi
+  printf '%s' "${cleaned}"
+}
+
+if [ -z "${GDRIVE_SA_JSON:-}" ]; then
+  echo "::error::Missing required input/secret GDRIVE_SA_JSON."
+  exit 1
+fi
+
+if ! python3 -c 'import json, os, sys; d = json.loads(os.environ["GDRIVE_SA_JSON"]); sys.exit(0 if isinstance(d, dict) else 1)' >/dev/null 2>&1; then
+  echo "::error::GDRIVE_SA_JSON must be a valid JSON object (Google Cloud Service Account key)."
+  exit 1
+fi
+
+if [ -z "${GDRIVE_FOLDER_ID:-}" ]; then
+  echo "::error::Missing required input/secret GDRIVE_FOLDER_ID."
+  exit 1
+fi
+
+CLEAN_FOLDER_ID="$(printf '%s' "${GDRIVE_FOLDER_ID}" | tr -d '[:space:]')"
+if ! printf '%s' "${CLEAN_FOLDER_ID}" | grep -Eq '^[A-Za-z0-9_-]{10,128}$'; then
+  echo "::error::Invalid GDRIVE_FOLDER_ID format (expected Google Drive folder ID, 10-128 URL-safe chars)."
+  exit 1
+fi
+
+UNZIP_ARCHIVES="$(normalize_bool "unzip_archives" "${RAW_UNZIP_ARCHIVES:-}" "true")"
+EXPORT_GOOGLE_DOCS="$(normalize_bool "export_google_docs" "${RAW_EXPORT_GOOGLE_DOCS:-}" "false")"
+DEBUG_LISTING="$(normalize_bool "debug_listing" "${RAW_DEBUG_LISTING:-}" "false")"
+MIRROR_DELETE="$(normalize_bool "mirror_delete" "${RAW_MIRROR_DELETE:-}" "false")"
+SKIP_NESTED_ZIPS="$(normalize_bool "skip_nested_zips" "${RAW_SKIP_NESTED_ZIPS:-}" "false")"
+
+CLEAN_EXPORT_FORMATS="$(printf '%s' "${RAW_EXPORT_FORMATS:-md,docx,xlsx,pptx,pdf}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+if [ -z "${CLEAN_EXPORT_FORMATS}" ]; then
+  CLEAN_EXPORT_FORMATS="md,docx,xlsx,pptx,pdf"
+fi
+ALLOWED_FORMATS_RE='^(md|docx|xlsx|pptx|pdf|txt|csv|tsv|html|rtf|odt|ods|odp|epub|svg|png|jpg|jpeg)(,(md|docx|xlsx|pptx|pdf|txt|csv|tsv|html|rtf|odt|ods|odp|epub|svg|png|jpg|jpeg))*$'
+if ! printf '%s' "${CLEAN_EXPORT_FORMATS}" | grep -Eq "${ALLOWED_FORMATS_RE}"; then
+  echo "::error::Invalid google_docs_export_formats='${CLEAN_EXPORT_FORMATS}' (expected comma-separated formats such as md,docx,xlsx,pptx,pdf)."
+  exit 1
+fi
+
+CLEAN_PUSH_MODE="$(printf '%s' "${RAW_PUSH_MODE:-direct}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+if [ -z "${CLEAN_PUSH_MODE}" ]; then
+  CLEAN_PUSH_MODE="direct"
+fi
+if [ "${CLEAN_PUSH_MODE}" != "direct" ] && [ "${CLEAN_PUSH_MODE}" != "pr" ]; then
+  echo "::error::Invalid push_mode='${CLEAN_PUSH_MODE}' (expected 'direct' or 'pr')."
+  exit 1
+fi
+
+CLEAN_EXEMPT="$(printf '%s' "${RAW_EXEMPT_GH_SHA256:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+if [ -n "${CLEAN_EXEMPT}" ]; then
+  IFS=',' read -r -a EXEMPT_ARR <<< "${CLEAN_EXEMPT}"
+  for h in "${EXEMPT_ARR[@]}"; do
+    if ! printf '%s' "${h}" | grep -Eq '^[0-9a-f]{64}$'; then
+      echo "::error::Invalid exempt_github_token_sha256 entry (expected 64-char hex SHA256)."
+      exit 1
+    fi
+  done
+  if [[ "${CLEAN_EXEMPT}" == *, ]]; then
+    echo "::error::Invalid exempt_github_token_sha256 entry (trailing comma not allowed)."
+    exit 1
+  fi
+fi
+
+CONFIRM_DEL="$(printf '%s' "${RAW_CONFIRM_MIRROR_DELETE:-}" | tr -d '[:space:]')"
+if [ "${MIRROR_DELETE}" = "true" ]; then
+  if [ -z "${CONFIRM_DEL}" ] || [ "${CONFIRM_DEL}" = "PREVIEW" ]; then
+    MIRROR_DELETE_MODE="PREVIEW"
+    EXPECTED_DELETE_COUNT="0"
+    EXPECTED_DELETE_HASH=""
+    echo "[INFO] mirror_delete=true in PREVIEW mode (dry-run only, no files will be deleted)."
+  elif printf '%s' "${CONFIRM_DEL}" | grep -Eq '^DELETE:[1-9][0-9]*:[0-9a-f]{16}$'; then
+    MIRROR_DELETE_MODE="EXECUTE"
+    EXPECTED_DELETE_COUNT="$(printf '%s' "${CONFIRM_DEL}" | cut -d':' -f2)"
+    EXPECTED_DELETE_HASH="$(printf '%s' "${CONFIRM_DEL}" | cut -d':' -f3)"
+    echo "[INFO] mirror_delete=true armed for snapshot DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}"
+  else
+    echo "::error::Invalid confirm_mirror_delete='${CONFIRM_DEL}'. Use empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_16>'."
+    exit 1
+  fi
+else
+  MIRROR_DELETE_MODE="OFF"
+  EXPECTED_DELETE_COUNT="0"
+  EXPECTED_DELETE_HASH=""
+fi
+
+CLEAN_MAX_AGE="$(printf '%s' "${RAW_MAX_AGE:-}" | tr -d '[:space:]')"
+if [ -n "${CLEAN_MAX_AGE}" ]; then
+  if ! printf '%s' "${CLEAN_MAX_AGE}" | grep -Eq '^[0-9]+(ms|s|m|h|d|w|M|y)$'; then
+    echo "::error::Invalid max_age format '${CLEAN_MAX_AGE}' (expected e.g. 24h, 7d, 30m)."
+    exit 1
+  fi
+  if [ "${MIRROR_DELETE}" = "true" ]; then
+    echo "::error::mirror_delete=true cannot be combined with max_age (would delete older files)."
+    exit 1
+  fi
+fi
+
+# Trim whitespace BEFORE fallback so whitespace-only input falls through cleanly to VAR/default.
+DEFAULT_SUBDIR="inbox/gdrive"
+if [[ "${INPUT_TARGET_SUBDIR:-}" == *$'\n'* || "${INPUT_TARGET_SUBDIR:-}" == *$'\r'* ]]; then
+  echo "::error::target_subdir must not contain newline characters."
+  exit 1
+fi
+if [[ "${VAR_TARGET_SUBDIR:-}" == *$'\n'* || "${VAR_TARGET_SUBDIR:-}" == *$'\r'* ]]; then
+  echo "::error::TARGET_SUBDIR variable must not contain newline characters."
+  exit 1
+fi
+
+TRIM_INPUT="$(printf '%s' "${INPUT_TARGET_SUBDIR:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+TRIM_VAR="$(printf '%s' "${VAR_TARGET_SUBDIR:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+if [ -n "${TRIM_INPUT}" ]; then
+  TRIMMED_SUBDIR="${TRIM_INPUT}"
+elif [ -n "${TRIM_VAR}" ]; then
+  TRIMMED_SUBDIR="${TRIM_VAR}"
+else
+  TRIMMED_SUBDIR="${DEFAULT_SUBDIR}"
+fi
+
+if [ "${TRIMMED_SUBDIR}" = "." ] || [ "${TRIMMED_SUBDIR}" = "ROOT" ] || [ "${TRIMMED_SUBDIR}" = "root" ]; then
+  if [ "${MIRROR_DELETE}" = "true" ]; then
+    echo "::error::mirror_delete=true is strictly forbidden when target directory is repository root."
+    exit 1
+  fi
+  IS_ROOT_TARGET="true"
+  CLEAN_SUBDIR=""
+  echo "[INFO] Target directory explicitly set to repository root."
+else
+  CLEAN_SUBDIR="$(printf '%s' "${TRIMMED_SUBDIR}" | sed 's#\\#/#g; s#//*#/#g; s#^\(\./\)*##; s#^/*##; s#/*$##')"
+  if [ -z "${CLEAN_SUBDIR}" ]; then
+    echo "::error::Target directory resolved to empty. Set target_subdir or pass '.' / 'ROOT' explicitly."
+    exit 1
+  fi
+  if printf '%s' "${CLEAN_SUBDIR}" | grep -Eq '(^|/)\.\.(/|$)'; then
+    echo "::error::Invalid target_subdir containing '..': ${CLEAN_SUBDIR}"
+    exit 1
+  fi
+  CLEAN_SUBDIR_LOWER="$(printf '%s' "${CLEAN_SUBDIR}" | tr '[:upper:]' '[:lower:]')"
+  if [ "${CLEAN_SUBDIR_LOWER}" = ".git" ] || [ "${CLEAN_SUBDIR_LOWER}" = ".github" ] || [[ "${CLEAN_SUBDIR_LOWER}" == .git/* ]] || [[ "${CLEAN_SUBDIR_LOWER}" == .github/* ]]; then
+    echo "::error::target_subdir cannot point into protected directory: ${CLEAN_SUBDIR}"
+    exit 1
+  fi
+  IS_ROOT_TARGET="false"
+  echo "[INFO] Target directory: ${CLEAN_SUBDIR}"
+fi
+
+emit_output "unzip_archives" "${UNZIP_ARCHIVES}"
+emit_output "export_google_docs" "${EXPORT_GOOGLE_DOCS}"
+emit_output "google_docs_export_formats" "${CLEAN_EXPORT_FORMATS}"
+emit_output "debug_listing" "${DEBUG_LISTING}"
+emit_output "mirror_delete" "${MIRROR_DELETE}"
+emit_output "mirror_delete_mode" "${MIRROR_DELETE_MODE}"
+emit_output "expected_delete_count" "${EXPECTED_DELETE_COUNT}"
+emit_output "expected_delete_hash" "${EXPECTED_DELETE_HASH}"
+emit_output "skip_nested_zips" "${SKIP_NESTED_ZIPS}"
+emit_output "push_mode" "${CLEAN_PUSH_MODE}"
+emit_output "exempt_gh_sha256" "${CLEAN_EXEMPT}"
+emit_output "max_age" "${CLEAN_MAX_AGE}"
+emit_output "is_root_target" "${IS_ROOT_TARGET}"
+emit_output "clean_subdir" "${CLEAN_SUBDIR}"

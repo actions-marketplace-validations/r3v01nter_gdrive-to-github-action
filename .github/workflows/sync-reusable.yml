@@ -134,11 +134,11 @@ jobs:
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
       # so invoke this repository's root composite Action directly.
-      # Release process: before tagging v1.0.0, perform a two-step release commit pinning this ref to the
-      # frozen action.yml/src/ commit's full 40-char SHA for an immutable supply chain.
+      # Pinned to the frozen v1.0.0 runtime commit (action.yml and src/ are byte-for-byte identical
+      # to tag v1.0.0) for an end-to-end immutable supply chain.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@main
+        uses: r3v01nter/gdrive-to-github-action@20e3d5e05971b3e90a243961ea38ee98d98c40e6 # v1.0.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

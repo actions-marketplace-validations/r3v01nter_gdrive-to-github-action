@@ -28,8 +28,8 @@ jobs:
 
       - name: Sync from Google Drive
         id: gdrive
-        # Before v1.0.0 is tagged, tracks @main. Pin to @v1.0.0 or a full 40-char commit SHA in production.
-        uses: r3v01nter/gdrive-to-github-action@main
+        # Pinned to v1.0.0; pin a full 40-char commit SHA for maximum supply-chain assurance.
+        uses: r3v01nter/gdrive-to-github-action@v1.0.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

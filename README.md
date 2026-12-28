@@ -23,7 +23,7 @@ Add this step to any workflow after checking out your repository:
   with:
     fetch-depth: 10
 
-- uses: r3v01nter/gdrive-to-github-action@main # tracks @main pre-release; pin a tag or full 40-char SHA in production
+- uses: r3v01nter/gdrive-to-github-action@v1.0.0 # pin a full 40-char commit SHA in high-security production
   with:
     gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
     gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
@@ -116,4 +116,4 @@ bash tests/test_pull.sh
 bash tests/test_deliver.sh
 ```
 
-See [SECURITY.md](./SECURITY.md) for vulnerability reporting and credential rotation. Licensed under [MIT](./LICENSE).
+See [CHANGELOG.md](./CHANGELOG.md) for release notes and [SECURITY.md](./SECURITY.md) for vulnerability reporting and credential rotation. Licensed under [MIT](./LICENSE).

@@ -1,0 +1,110 @@
+name: Sync from Google Drive (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      target_subdir:
+        description: "Destination subdir (falls back to repo var TARGET_SUBDIR, then inbox/gdrive; '.' or 'ROOT' for repo root)."
+        required: false
+        type: string
+        default: ""
+      unzip_archives:
+        description: "Safely extract .zip archives and skip raw .zip files."
+        required: false
+        type: boolean
+        default: true
+      export_google_docs:
+        description: "Export native Google Docs/Sheets/Slides instead of skipping them."
+        required: false
+        type: boolean
+        default: false
+      google_docs_export_formats:
+        description: "Export formats when export_google_docs=true."
+        required: false
+        type: string
+        default: "md,docx,xlsx,pptx,pdf"
+      push_mode:
+        description: "Delivery mode: 'direct' or 'pr'."
+        required: false
+        type: string
+        default: "direct"
+      commit_message:
+        description: "Optional custom commit message."
+        required: false
+        type: string
+        default: ""
+      debug_listing:
+        description: "Debug only: list filenames in logs and public preview summaries."
+        required: false
+        type: boolean
+        default: false
+      skip_nested_zips:
+        description: "Skip nested .zip files inside archives with a warning instead of failing."
+        required: false
+        type: boolean
+        default: false
+      mirror_delete:
+        description: "High-risk: two-phase snapshot mirror delete (default false)."
+        required: false
+        type: boolean
+        default: false
+      confirm_mirror_delete:
+        description: "Only when mirror_delete=true: empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_16>'."
+        required: false
+        type: string
+        default: ""
+      max_age:
+        description: "Optional rclone --max-age filter (e.g. 24h, 7d); incompatible with mirror_delete."
+        required: false
+        type: string
+        default: ""
+      exempt_github_token_sha256:
+        description: "Optional comma-separated 64-hex SHA256 allowlist for synthetic GITHUB_TOKEN test fixtures."
+        required: false
+        type: string
+        default: ""
+    secrets:
+      GDRIVE_SA_JSON:
+        required: true
+      GDRIVE_FOLDER_ID:
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: gdrive-sync-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      VAR_TARGET_SUBDIR: ${{ vars.TARGET_SUBDIR }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+
+      # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
+      # so invoke this repository's root composite Action directly. Pin to a release tag/SHA after v1.0.0.
+      - name: Sync Google Drive folder
+        uses: r3v01nter/Gdrive-to-Github-Action@main
+        with:
+          gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+          target_subdir: ${{ inputs.target_subdir }}
+          unzip_archives: ${{ inputs.unzip_archives }}
+          export_google_docs: ${{ inputs.export_google_docs }}
+          google_docs_export_formats: ${{ inputs.google_docs_export_formats }}
+          push_mode: ${{ inputs.push_mode }}
+          commit_message: ${{ inputs.commit_message }}
+          debug_listing: ${{ inputs.debug_listing }}
+          skip_nested_zips: ${{ inputs.skip_nested_zips }}
+          mirror_delete: ${{ inputs.mirror_delete }}
+          confirm_mirror_delete: ${{ inputs.confirm_mirror_delete }}
+          max_age: ${{ inputs.max_age }}
+          exempt_github_token_sha256: ${{ inputs.exempt_github_token_sha256 }}

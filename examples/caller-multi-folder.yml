@@ -25,8 +25,8 @@ jobs:
 
       - name: Sync notes folder
         id: notes
-        # Pinned to v1.1.0; Commit B updates this to v1.2.0 (or pin a full 40-char commit SHA).
-        uses: r3v01nter/gdrive-to-github-action@v1.1.0
+        # Pinned to v1.2.0; pin a full 40-char commit SHA for maximum supply-chain assurance.
+        uses: r3v01nter/gdrive-to-github-action@v1.2.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_NOTES_FOLDER_ID }}
@@ -58,8 +58,8 @@ jobs:
 
       - name: Sync exports folder
         id: exports
-        # Pinned to v1.1.0; Commit B updates this to v1.2.0 (or pin a full 40-char commit SHA).
-        uses: r3v01nter/gdrive-to-github-action@v1.1.0
+        # Pinned to v1.2.0; pin a full 40-char commit SHA for maximum supply-chain assurance.
+        uses: r3v01nter/gdrive-to-github-action@v1.2.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_EXPORTS_FOLDER_ID }}

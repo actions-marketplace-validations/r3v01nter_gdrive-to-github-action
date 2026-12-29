@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-29
+
+### Added
+- **Keyless GCP WIF / OIDC Authentication (`gdrive_access_token`)** (`action.yml`, `src/validate.sh`, `src/pull.sh`, `.github/workflows/sync-reusable.yml`): supports short-lived OAuth2 access tokens (e.g. `google-github-actions/auth` with `token_format: access_token` and `create_credentials_file: false`), strictly mutually exclusive with `gdrive_sa_json` (which is now `required: false`). Tokens are immediately masked with `::add-mask::`, scoped solely to `validate`/`pull` (never passed to `guardrails`/`deliver`/`open_pr` or `GITHUB_OUTPUT`), encoded as JSON into a `0600` temp `rclone.conf` with a 55-minute UTC expiry, and destroyed on exit with zero workspace residue. `sync-reusable.yml` exposes optional `secrets.GDRIVE_ACCESS_TOKEN` without adding `id-token` permissions.
+- **Google Shared Drive Support (`gdrive_team_drive_id`)**: validates optional Shared Drive IDs against `^[A-Za-z0-9_-]{8,128}$` and writes `team_drive = ...` into the `0600` temp `rclone.conf` for both auth modes.
+- **Fine-Grained Path Filters (`include_patterns` & `exclude_patterns`)**: brace-aware parsing (comma- or newline-separated, max 100 rules, max 256 chars each, control chars blocked) compiled into a `0600` temp `--filter-from` file (excludes first, then includes, trailing `- **`) passed uniformly to `rclone size`, `lsf`, and `copy`.
+- **Zero-Write Dry-Run Mode (`dry_run`)**: runs `validate` → `pull` → `guardrails` plus `DIRTY_WORKTREE` checks and read-only `rsync -an` preview (using an empty temp baseline when `target_subdir` does not exist yet — never runs `mkdir -p` or modifies `.git/config`), emits planned addition/update/deletion counts and `delete_snapshot_token` (when `mirror_delete=true`) with public-repo redaction, and exits `0` with `has_changes=false` and `pr_ready=false`.
+- **PR Title & Label Customization (`pr_title` & `pr_labels`)**: supports single-line custom PR titles (max 200 chars) and up to 10 comma-separated PR labels (max 50 chars each) passed safely via env/argv; missing target-repo labels emit `::warning::` without failing PR delivery.
+- **New Caller Examples**: added `examples/caller-action-wif.yml` (pinned `google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0`, Shared Drive, `exclude_patterns`, custom PR title/labels) and `examples/caller-multi-folder.yml` (isolated multi-folder sync jobs).
+- **CI Inputs Parity & Permission Guard** (`.github/workflows/ci.yml`): verifies `GDRIVE_ACCESS_TOKEN` stays scoped to `validate`/`pull`, enforces 100% parity across all non-secret inputs between `action.yml` and `sync-reusable.yml`, and forbids `id-token` permissions on `sync-reusable.yml`.
+
+### Changed
+- **Immutable Supply-Chain Pinning**: pinned both `sync_direct` and `sync_pr` in `.github/workflows/sync-reusable.yml` to the frozen `v1.2.0` runtime commit `45fd153d4a79af8ec016dbb78268ba3533d15a03` (`action.yml` and `src/` are byte-for-byte identical to `v1.2.0`). Updated `README.md` and all 4 `examples/*.yml` files to `@v1.2.0`.
+
+### Security
+- **Filter + Mirror-Delete Mutual Exclusion** (`src/validate.sh`): rejects `mirror_delete=true` combined with non-empty `include_patterns` or `exclude_patterns` (`INVALID_INPUT`) to prevent deleting excluded repository files.
+- **Strict Pattern Error Delivery** (`src/validate.sh`): `parse_patterns()` emits `::error::` annotations on `stderr` so validation diagnostics are never swallowed by command substitution.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

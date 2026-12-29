@@ -26,7 +26,7 @@ Add this step to any workflow after checking out your repository:
     fetch-depth: 10
     persist-credentials: false
 
-- uses: r3v01nter/gdrive-to-github-action@v1.1.0 # pin a full 40-char commit SHA in high-security production
+- uses: r3v01nter/gdrive-to-github-action@v1.2.0 # pin a full 40-char commit SHA in high-security production
   with:
     gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
     gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
@@ -46,7 +46,7 @@ For keyless **GCP Workload Identity Federation (WIF / OIDC)** without JSON keys 
     token_format: "access_token"
     access_token_scopes: "https://www.googleapis.com/auth/drive.readonly"
     create_credentials_file: false
-- uses: r3v01nter/gdrive-to-github-action@v1.1.0
+- uses: r3v01nter/gdrive-to-github-action@v1.2.0
   with:
     gdrive_access_token: ${{ steps.auth.outputs.access_token }}
     gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

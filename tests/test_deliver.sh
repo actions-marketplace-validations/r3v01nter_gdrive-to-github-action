@@ -1105,4 +1105,168 @@ if [ -e "${CASE_SPEC}/work/inbox/gdrive/${SPEC_NAME}" ]; then
 fi
 echo "[PASS] mirror-delete-special-chars-roundtrip"
 
+# --- 14. P1-01: snapshot binds deletion file content, entry type/symlink target, and fails closed on newline names ---
+CASE_DELBIND="$(setup_repo delbind)"
+mkdir -p "${CASE_DELBIND}/work/inbox/deltest"
+printf 'keep\n' > "${CASE_DELBIND}/work/inbox/deltest/keep.md"
+printf 'v1 old\n' > "${CASE_DELBIND}/work/inbox/deltest/old.md"
+printf 'regular\n' > "${CASE_DELBIND}/work/inbox/deltest/kind.md"
+git -C "${CASE_DELBIND}/work" add -A
+git -C "${CASE_DELBIND}/work" commit -q -m "seed deltest"
+git -C "${CASE_DELBIND}/work" push -q origin main
+printf 'keep\n' > "${CASE_DELBIND}/stage/keep.md"
+
+# 14a. Mutate content of planned deletion file (same path, same count) -> SNAPSHOT_MISMATCH, then re-preview succeeds
+OUT_DB1="${CASE_DELBIND}/out_db1.txt"
+: > "${OUT_DB1}"
+(
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_DB1}" bash "${DELIVER_SH}"
+)
+DB1_TOK="$(get_out "${OUT_DB1}" delete_snapshot_token)"
+DB1_CNT="$(printf '%s' "${DB1_TOK}" | cut -d':' -f2)"
+DB1_HASH="$(printf '%s' "${DB1_TOK}" | cut -d':' -f3)"
+
+printf 'v2 modified\n' > "${CASE_DELBIND}/work/inbox/deltest/old.md"
+git -C "${CASE_DELBIND}/work" add inbox/deltest/old.md
+git -C "${CASE_DELBIND}/work" commit -q -m "modify deletion target content"
+git -C "${CASE_DELBIND}/work" push -q origin main
+
+OUT_DB1E="${CASE_DELBIND}/out_db1e.txt"
+: > "${OUT_DB1E}"
+if (
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${DB1_CNT}" EXPECTED_DELETE_HASH="${DB1_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_DB1E}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] mutated deletion file content should trigger SNAPSHOT_MISMATCH"
+  exit 1
+fi
+[ "$(get_out "${OUT_DB1E}" error_code)" = "SNAPSHOT_MISMATCH" ]
+grep -q 'v2 modified' "${CASE_DELBIND}/work/inbox/deltest/old.md"
+
+OUT_DB1R="${CASE_DELBIND}/out_db1r.txt"
+: > "${OUT_DB1R}"
+(
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_DB1R}" bash "${DELIVER_SH}"
+)
+DB1R_TOK="$(get_out "${OUT_DB1R}" delete_snapshot_token)"
+DB1R_CNT="$(printf '%s' "${DB1R_TOK}" | cut -d':' -f2)"
+DB1R_HASH="$(printf '%s' "${DB1R_TOK}" | cut -d':' -f3)"
+(
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${DB1R_CNT}" EXPECTED_DELETE_HASH="${DB1R_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 bash "${DELIVER_SH}"
+)
+if [ -e "${CASE_DELBIND}/work/inbox/deltest/old.md" ] || [ -e "${CASE_DELBIND}/work/inbox/deltest/kind.md" ]; then
+  echo "::error::[FAIL] re-preview EXECUTE failed to delete updated targets"
+  exit 1
+fi
+
+# 14b. Regular file replaced by symlink AND symlink target change (same path) -> SNAPSHOT_MISMATCH zero-delete
+printf 'regular\n' > "${CASE_DELBIND}/work/inbox/deltest/kind.md"
+git -C "${CASE_DELBIND}/work" add inbox/deltest/kind.md
+git -C "${CASE_DELBIND}/work" commit -q -m "re-add regular kind.md"
+git -C "${CASE_DELBIND}/work" push -q origin main
+
+OUT_DB2A="${CASE_DELBIND}/out_db2a.txt"
+: > "${OUT_DB2A}"
+(
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_DB2A}" bash "${DELIVER_SH}"
+)
+DB2A_TOK="$(get_out "${OUT_DB2A}" delete_snapshot_token)"
+DB2A_CNT="$(printf '%s' "${DB2A_TOK}" | cut -d':' -f2)"
+DB2A_HASH="$(printf '%s' "${DB2A_TOK}" | cut -d':' -f3)"
+
+rm "${CASE_DELBIND}/work/inbox/deltest/kind.md"
+ln -s "target_a.txt" "${CASE_DELBIND}/work/inbox/deltest/kind.md"
+git -C "${CASE_DELBIND}/work" add -A inbox/deltest/kind.md
+git -C "${CASE_DELBIND}/work" commit -q -m "replace regular file with symlink"
+git -C "${CASE_DELBIND}/work" push -q origin main
+
+OUT_DB2E="${CASE_DELBIND}/out_db2e.txt"
+: > "${OUT_DB2E}"
+if (
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${DB2A_CNT}" EXPECTED_DELETE_HASH="${DB2A_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_DB2E}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] regular->symlink swap should trigger SNAPSHOT_MISMATCH"
+  exit 1
+fi
+[ "$(get_out "${OUT_DB2E}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ -L "${CASE_DELBIND}/work/inbox/deltest/kind.md" ]
+
+OUT_DB2B="${CASE_DELBIND}/out_db2b.txt"
+: > "${OUT_DB2B}"
+(
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_DB2B}" bash "${DELIVER_SH}"
+)
+DB2B_TOK="$(get_out "${OUT_DB2B}" delete_snapshot_token)"
+DB2B_CNT="$(printf '%s' "${DB2B_TOK}" | cut -d':' -f2)"
+DB2B_HASH="$(printf '%s' "${DB2B_TOK}" | cut -d':' -f3)"
+
+ln -sf "target_b.txt" "${CASE_DELBIND}/work/inbox/deltest/kind.md"
+git -C "${CASE_DELBIND}/work" add -A inbox/deltest/kind.md
+git -C "${CASE_DELBIND}/work" commit -q -m "retarget symlink"
+git -C "${CASE_DELBIND}/work" push -q origin main
+
+OUT_DB2F="${CASE_DELBIND}/out_db2f.txt"
+: > "${OUT_DB2F}"
+if (
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${DB2B_CNT}" EXPECTED_DELETE_HASH="${DB2B_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_DB2F}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] symlink target change should trigger SNAPSHOT_MISMATCH"
+  exit 1
+fi
+[ "$(get_out "${OUT_DB2F}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ "$(readlink "${CASE_DELBIND}/work/inbox/deltest/kind.md")" = "target_b.txt" ]
+
+# 14c. Filename containing newline fails closed with INVALID_INPUT in PREVIEW (redacted on public repo)
+NL_NAME=$'bad\nname.md'
+printf 'nl payload\n' > "${CASE_DELBIND}/work/inbox/deltest/${NL_NAME}"
+git -C "${CASE_DELBIND}/work" add -A inbox/deltest
+git -C "${CASE_DELBIND}/work" commit -q -m "add newline filename"
+git -C "${CASE_DELBIND}/work" push -q origin main
+
+OUT_DB3="${CASE_DELBIND}/out_db3.txt"
+: > "${OUT_DB3}"
+if NL_LOG="$(
+  cd "${CASE_DELBIND}/work"
+  env STAGE_DIR="${CASE_DELBIND}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/deltest" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW IS_PRIVATE_REPO=false DEBUG_LISTING=false \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_DB3}" bash "${DELIVER_SH}" 2>&1
+)"; then
+  echo "::error::[FAIL] newline filename should fail closed in PREVIEW"
+  exit 1
+fi
+[ "$(get_out "${OUT_DB3}" error_code)" = "INVALID_INPUT" ]
+if printf '%s' "${NL_LOG}" | grep -q 'name\.md'; then
+  echo "::error::[FAIL] newline filename error leaked raw filename on public repo: ${NL_LOG}"
+  exit 1
+fi
+[ -f "${CASE_DELBIND}/work/inbox/deltest/${NL_NAME}" ]
+echo "[PASS] p1-01-deletion-snapshot-content-symlink-and-newline"
+
 echo "All deliver.sh end-to-end tests passed."

@@ -129,7 +129,27 @@ jobs:
       - name: Clean up sandbox branch
         if: always()
         run: |
-          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${SANDBOX_BRANCH}" >/dev/null 2>&1 || true
+          set -uo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "${err_file}"' EXIT
+          if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${SANDBOX_BRANCH}" >/dev/null 2>"${err_file}"; then
+            SB_STATUS="deleted"
+          else
+            err_msg="$(cat "${err_file}")"
+            if printf '%s' "${err_msg}" | grep -Eqi 'Reference does not exist|HTTP 404|HTTP 422|Not Found'; then
+              SB_STATUS="absent (no cleanup needed)"
+            else
+              SB_STATUS="failed"
+              echo "::warning::Failed to delete sandbox branch '${SANDBOX_BRANCH}': ${err_msg}"
+            fi
+          fi
+          {
+            echo ""
+            echo "#### Cleanup Status"
+            echo "| Resource | Status |"
+            echo "| :--- | :--- |"
+            echo "| Branch \`${SANDBOX_BRANCH}\` | ${SB_STATUS} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
   e2e-pr:
     needs: check-secrets
@@ -234,15 +254,25 @@ jobs:
             echo "| Run 1 | \`${R1_OUTCOME}\` | \`${R1_CHANGES}\` | ${R1_PR:-—} | \`${R1_STAGED}\` | \`${R1_IGNORED}\` | \`${R1_ERR}\` |"
             echo "| Run 2 | \`${R2_OUTCOME}\` | \`${R2_CHANGES}\` | ${R2_PR:-—} | — | — | \`${R2_ERR}\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
-          if [ "${R1_OUTCOME}" = "success" ] && [ "${R2_OUTCOME}" = "success" ]; then
-            if [ "${R2_CHANGES}" != "false" ]; then
-              echo "::error::Expected Run 2 has_changes=false for identical Drive tree, got '${R2_CHANGES}'."
-              exit 1
-            fi
-            if [ -n "${R1_PR}" ] && [ "${R1_PR}" != "${R2_PR}" ]; then
-              echo "::error::Expected Run 2 to reuse PR '${R1_PR}', got '${R2_PR}'."
-              exit 1
-            fi
+          if [ "${R1_OUTCOME}" != "success" ]; then
+            echo "::error::Expected Run 1 outcome=success, got '${R1_OUTCOME}' (error_code='${R1_ERR}')."
+            exit 1
+          fi
+          if [ -z "${R1_PR}" ] || [[ ! "${R1_PR}" =~ ^https:// ]]; then
+            echo "::error::Expected Run 1 pr_url to be a non-empty https:// URL, got '${R1_PR}'."
+            exit 1
+          fi
+          if [ "${R2_OUTCOME}" != "success" ]; then
+            echo "::error::Expected Run 2 outcome=success, got '${R2_OUTCOME}' (error_code='${R2_ERR}')."
+            exit 1
+          fi
+          if [ "${R2_CHANGES}" != "false" ]; then
+            echo "::error::Expected Run 2 has_changes=false for identical Drive tree, got '${R2_CHANGES}'."
+            exit 1
+          fi
+          if [ "${R2_PR}" != "${R1_PR}" ]; then
+            echo "::error::Expected Run 2 to reuse PR '${R1_PR}', got '${R2_PR}'."
+            exit 1
           fi
 
       - name: Clean up sandbox PR and branches
@@ -250,8 +280,46 @@ jobs:
         env:
           PR_URL: ${{ steps.run1.outputs.pr_url }}
         run: |
-          if [ -n "${PR_URL}" ]; then
-            gh pr close "${PR_URL}" --delete-branch=false >/dev/null 2>&1 || true
+          set -uo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "${err_file}"' EXIT
+          delete_branch() {
+            local br="$1"
+            : > "${err_file}"
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${br}" >/dev/null 2>"${err_file}"; then
+              printf '%s' "deleted"
+            else
+              local em
+              em="$(cat "${err_file}")"
+              if printf '%s' "${em}" | grep -Eqi 'Reference does not exist|HTTP 404|HTTP 422|Not Found'; then
+                printf '%s' "absent (no cleanup needed)"
+              else
+                echo "::warning::Failed to delete sandbox branch '${br}': ${em}" >&2
+                printf '%s' "failed"
+              fi
+            fi
+          }
+          if [ -z "${PR_URL}" ]; then
+            PR_STATUS="absent (no PR URL emitted)"
+          elif gh pr close "${PR_URL}" --delete-branch=false >/dev/null 2>"${err_file}"; then
+            PR_STATUS="closed"
+          else
+            em="$(cat "${err_file}")"
+            if printf '%s' "${em}" | grep -Eqi 'already closed|not found'; then
+              PR_STATUS="absent (already closed)"
+            else
+              PR_STATUS="failed"
+              echo "::warning::Failed to close sandbox PR '${PR_URL}': ${em}"
+            fi
           fi
-          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${PR_BRANCH}" >/dev/null 2>&1 || true
-          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${SANDBOX_BRANCH}" >/dev/null 2>&1 || true
+          PR_BR_STATUS="$(delete_branch "${PR_BRANCH}")"
+          SB_BR_STATUS="$(delete_branch "${SANDBOX_BRANCH}")"
+          {
+            echo ""
+            echo "#### Cleanup Status"
+            echo "| Resource | Status |"
+            echo "| :--- | :--- |"
+            echo "| PR ${PR_URL:-—} | ${PR_STATUS} |"
+            echo "| Branch \`${PR_BRANCH}\` | ${PR_BR_STATUS} |"
+            echo "| Branch \`${SANDBOX_BRANCH}\` | ${SB_BR_STATUS} |"
+          } >> "${GITHUB_STEP_SUMMARY}"

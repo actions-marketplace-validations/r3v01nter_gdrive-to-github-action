@@ -305,15 +305,37 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
   DRY_RUN_TMP="$(mktemp)"
   LC_ALL=C.UTF-8 rsync -an --delete --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/" > "${DRY_RUN_TMP}"
   DEL_LIST_TMP="$(mktemp)"
-  SNAPSHOT_META="$(python3 - "${CLEAN_SUBDIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" << 'PYSNAP'
+  PYSNAP_RC=0
+  SNAPSHOT_META="$(python3 - "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" << 'PYSNAP'
 import hashlib
 import os
+import re
+import stat
 import sys
 
 clean_subdir = sys.argv[1]
-stage_dir = os.path.abspath(sys.argv[2])
-dry_run_path = sys.argv[3]
-del_list_path = sys.argv[4]
+target_dir = os.path.abspath(sys.argv[2])
+stage_dir = os.path.abspath(sys.argv[3])
+dry_run_path = sys.argv[4]
+del_list_path = sys.argv[5]
+debug_listing = sys.argv[6].strip().lower() == "true"
+is_private = sys.argv[7].strip().lower() == "true"
+
+def safe_log_str(value: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+    if cleaned.startswith("::"):
+        cleaned = "\\" + cleaned
+    return cleaned
+
+def stream_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as sf:
+        while True:
+            buf = sf.read(65536)
+            if not buf:
+                break
+            digest.update(buf)
+    return digest.hexdigest()
 
 # Extract exact deletion lines after the 12-byte "*deleting   " rsync itemize prefix.
 dels = set()
@@ -344,26 +366,58 @@ h.update(clean_subdir.encode("utf-8"))
 h.update(b"\n")
 h.update(b"staged\0")
 for rel, full in staged:
-    fdigest = hashlib.sha256()
-    with open(full, "rb") as sf:
-        while True:
-            buf = sf.read(65536)
-            if not buf:
-                break
-            fdigest.update(buf)
     h.update(rel.encode("utf-8"))
     h.update(b"\0")
-    h.update(fdigest.hexdigest().encode("ascii"))
+    h.update(stream_sha256(full).encode("ascii"))
     h.update(b"\n")
+
+# Bind every planned deletion entry's real on-disk type, symlink target, or file content hash without following symlinks.
 h.update(b"deletions\0")
 for item in del_lines:
-    h.update(item.encode("utf-8"))
-    h.update(b"\0")
+    rel_key = item[:-1] if item.endswith("/") else item
+    full = os.path.join(target_dir, rel_key)
+    if "\x00" in item or not rel_key or not os.path.lexists(full):
+        if debug_listing or is_private:
+            sys.stderr.write(f"[ERROR] Unresolvable deletion path in target directory: {safe_log_str(item)}\n")
+        else:
+            sys.stderr.write("[ERROR] Unresolvable deletion path in target directory (<redacted>; set debug_listing=true only if filenames are safe to expose).\n")
+        sys.exit(42)
+    st = os.lstat(full)
+    if stat.S_ISLNK(st.st_mode):
+        link_target = os.readlink(full)
+        h.update(b"symlink\0")
+        h.update(item.encode("utf-8"))
+        h.update(b"\0")
+        h.update(link_target.encode("utf-8", errors="surrogateescape"))
+        h.update(b"\n")
+    elif stat.S_ISDIR(st.st_mode):
+        h.update(b"dir\0")
+        h.update(item.encode("utf-8"))
+        h.update(b"\n")
+    elif stat.S_ISREG(st.st_mode):
+        h.update(b"file\0")
+        h.update(item.encode("utf-8"))
+        h.update(b"\0")
+        h.update(stream_sha256(full).encode("ascii"))
+        h.update(b"\n")
+    else:
+        h.update(b"other\0")
+        h.update(item.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(stat.S_IFMT(st.st_mode)).encode("ascii"))
+        h.update(b"\n")
 
 print(f"{len(del_lines)} {h.hexdigest()}")
 PYSNAP
-  )"
+  )" || PYSNAP_RC=$?
   rm -f "${DRY_RUN_TMP}"
+  if [ "${PYSNAP_RC}" -ne 0 ]; then
+    rm -f "${DEL_LIST_TMP}"
+    if [ "${PYSNAP_RC}" -eq 42 ]; then
+      fail_with "INVALID_INPUT" "Mirror delete snapshot aborted: one or more planned deletion paths could not be resolved literally on disk (e.g., filenames with newlines or control characters)."
+    fi
+    fail_with "INVALID_INPUT" "Mirror delete snapshot calculation failed (exit ${PYSNAP_RC})."
+  fi
   DELETE_COUNT="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $1}')"
   DELETE_HASH64="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $2}')"
   CONFIRM_TOKEN="DELETE:${DELETE_COUNT}:${DELETE_HASH64}"

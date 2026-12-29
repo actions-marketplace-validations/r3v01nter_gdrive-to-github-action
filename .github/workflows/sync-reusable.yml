@@ -158,7 +158,7 @@ jobs:
       # to tag v1.0.0) for an end-to-end immutable supply chain.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@ef587ce09723c6dafd64ce004f8b38723279a1b6 # v1.0.0
+        uses: r3v01nter/gdrive-to-github-action@5d81eb04f8e03d52068736690ff0763a815be747 # v1.0.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

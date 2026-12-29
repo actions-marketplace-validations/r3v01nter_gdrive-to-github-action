@@ -1,4 +1,4 @@
-name: "Google Drive to GitHub Sync"
+name: "GDrive to GitHub Sync"
 description: "Sync Google Drive folders to GitHub with secret scans, safe unzip, Docs-to-MD export, snapshot delete, and PR mode."
 author: "r3v01nter"
 

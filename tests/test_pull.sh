@@ -465,6 +465,14 @@ if OUT_NFC_DUP="$(run_pull "nfc_dup" DEBUG_LISTING=false FAKE_LSF_OUT="${NFC_DUP
   echo "::error::[FAIL] nfc_dup should have failed on NFC/NFD collision"
   exit 1
 fi
+if ! printf '%s' "${OUT_NFC_DUP}" | grep -q 'Found 1 duplicate relative path'; then
+  echo "::error::[FAIL] nfc_dup missing duplicate count error: ${OUT_NFC_DUP}"
+  exit 1
+fi
+if printf '%s' "${OUT_NFC_DUP}" | grep -q 'caf'; then
+  echo "::error::[FAIL] nfc_dup leaked filename when debug_listing=false"
+  exit 1
+fi
 grep -q '^error_code=DUPLICATE_DRIVE_PATH$' "${TMP_ROOT}/nfc_dup/gh_out.txt"
 assert_creds_cleaned "nfc_dup"
 if [ -n "$(find "${TMP_ROOT}/nfc_dup" -maxdepth 1 -name 'gdrive-raw.*' -print -quit)" ]; then

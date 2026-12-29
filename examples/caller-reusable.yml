@@ -37,7 +37,8 @@ permissions:
 
 jobs:
   sync:
-    # Pinned to v1.2.1; pin a full 40-char commit SHA for maximum supply-chain assurance.
+    # After v1.2.1 is published, replace @v1.2.1 with the published v1.2.1 release commit's full 40-char SHA
+    # (a self-referencing release commit cannot embed its own SHA ahead of time).
     uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@v1.2.1
     with:
       target_subdir: ${{ inputs.target_subdir }}

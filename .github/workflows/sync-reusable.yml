@@ -209,10 +209,10 @@ jobs:
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
       # so invoke this repository's root composite Action directly.
-      # Pre-v1.2.1 Commit A: temporarily point at @main; Commit B re-pins to the frozen 40-char SHA.
+      # Pinned to the frozen v1.2.1 runtime commit (action.yml and src/ are byte-for-byte identical to v1.2.1).
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@main
+        uses: r3v01nter/gdrive-to-github-action@9cbceb447436cceb140a14b523f47444682b4f3a # v1.2.1
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}
@@ -283,10 +283,10 @@ jobs:
           persist-credentials: false
           token: ${{ secrets.GH_TOKEN || github.token }}
 
-      # Pre-v1.2.1 Commit A: temporarily point at @main; Commit B re-pins to the frozen 40-char SHA.
+      # Pinned to the frozen v1.2.1 runtime commit (action.yml and src/ are byte-for-byte identical to v1.2.1).
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@main
+        uses: r3v01nter/gdrive-to-github-action@9cbceb447436cceb140a14b523f47444682b4f3a # v1.2.1
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}

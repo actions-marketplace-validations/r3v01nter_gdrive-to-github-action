@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Least-Privilege Split in Reusable Workflow** (`.github/workflows/sync-reusable.yml`): removed top-level `permissions:` and split execution into `sync_direct` (`contents: write` only) and `sync_pr` (`contents: write` + `pull-requests: write`), relaying all 10 `workflow_call.outputs` via `jobs.sync_direct.outputs.<k> || jobs.sync_pr.outputs.<k>`.
-- **Immutable Supply-Chain Pinning**: pinned both `sync_direct` and `sync_pr` in `.github/workflows/sync-reusable.yml` to the frozen `v1.1.0` runtime commit `84ba12afe8678181d9d8dbf52653988835925939` (`action.yml` and `src/` are byte-for-byte identical to `v1.1.0`). Updated `README.md` and `examples/*.yml` to `@v1.1.0`.
+- **Immutable Supply-Chain Pinning**: pinned both `sync_direct` and `sync_pr` in `.github/workflows/sync-reusable.yml` to the frozen `v1.1.0` runtime commit `af2f040e83999c553b697e5409d6c545e682be10` (`action.yml` and `src/` are byte-for-byte identical to `v1.1.0`). Updated `README.md` and `examples/*.yml` to `@v1.1.0`, and renamed the Action listing to `GDrive to GitHub Sync` (`gdrive-to-github-sync`).
 
 ### Security
 - **Worktree Isolation & Precise Staging** (`src/deliver.sh`): added pre-write `DIRTY_WORKTREE` fail-closed checks (empty Git index always required; clean full worktree for root targets; clean `target_subdir` for subdir targets). Non-mirror runs now exclude untracked `.gitignore` hits via `git check-ignore -z --stdin` and stage only synced files via literal NUL-separated pathspecs (`git --literal-pathspecs add --pathspec-from-file=... --pathspec-file-nul`), keeping already-tracked ignored files updatable while never pulling in unrelated dirty files.

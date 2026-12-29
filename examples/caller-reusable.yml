@@ -37,8 +37,8 @@ permissions:
 
 jobs:
   sync:
-    # Pinned to v1.2.0; pin a full 40-char commit SHA for maximum supply-chain assurance.
-    uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@v1.2.0
+    # Pinned to v1.2.1; pin a full 40-char commit SHA for maximum supply-chain assurance.
+    uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@v1.2.1
     with:
       target_subdir: ${{ inputs.target_subdir }}
       export_google_docs: ${{ inputs.export_google_docs }}

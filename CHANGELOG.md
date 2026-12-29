@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-29
+
+### Security
+- **[F-01] Binary & NUL-padded secret scan coverage** (`src/guardrails.py`): files classified as binary or NUL-padded are no longer skipped outright; `scan_file_for_secrets()` now streams 1 MiB overlapping chunks extracting printable ASCII and UTF-16LE/BE runs (including files with >8 KiB ASCII headers followed by UTF-16LE/BE tokens) and checks all 20 secret rules.
+- **[F-05] Unified snapshot helper binding `HEAD` & POSIX mode** (`src/deliver.sh`): merged `PYDRYSNAP` and `PYSNAP` into a single `compute_snapshot_meta()` helper and added `git rev-parse HEAD` plus POSIX permission bits (`stat.S_IMODE`) for staged and planned-deletion entries so base branch advances or executable-bit flips abort with `SNAPSHOT_MISMATCH`.
+- **[F-06] Independent staged file count verification** (`src/deliver.sh`): counts actual regular files in `STAGE_DIR` via `os.lstat`, rejecting any mismatch with `STAGED_COUNT` (`INVALID_INPUT`) and blocking `mirror_delete=true` when the actual count is `0`.
+- **[F-07] Content-based `rsync --checksum`** (`src/deliver.sh`): enabled `--checksum` on every `rsync -a` / `rsync -an` comparison and copy so same-size, same-mtime edits are never silently skipped.
+- **[F-08] Root-anchored `rsync` excludes** (`src/deliver.sh`): changed `--exclude='.git' --exclude='.github'` to `--exclude='/.git' --exclude='/.github'` across all `rsync` calls to match `guardrails.py` semantics.
+- **[F-09 / F-17] Symlink-safe temp dir & escaped secret masking** (`src/pull.sh`, `src/validate.sh`): `pull.sh` now writes `gdrive-sa.json`, `rclone.conf`, `rclone-filter.txt`, and `gdrive_lsf.txt` inside an exclusive `0700` `mktemp -d` directory using `O_EXCL | O_NOFOLLOW` and mode `0600` (immune to pre-planted `RUNNER_TEMP` symlinks). Added `mask_secret()` escaping `%` → `%25`, `\r` → `%0D`, `\n` → `%0A` before `::add-mask::`, and masked every non-empty line of Service Account `private_key`.
+- **[F-10] Exact lowercase `push_mode` guard** (`.github/workflows/sync-reusable.yml`): added pre-checkout checks in `sync_direct` and `sync_pr` enforcing exact lowercase `""`/`direct` and `pr` so mixed-case or whitespace-padded inputs fail closed instead of running under the wrong permission scope.
+- **[F-11 / F-12] Hardened `live-e2e.yml` scope** (`.github/workflows/live-e2e.yml`): restricted E2E jobs to `github.ref == 'refs/heads/main'` and moved `GH_TOKEN` out of job-level `env:` into cleanup steps only.
+- **[F-19] Strict `rclone` filter pattern validation** (`src/validate.sh`, `src/pull.sh`): enforced balanced brace matching (max nesting depth 3) and rejected rules starting with `#`, `;`, `+ `, `- `, or `! `.
+
+### Fixed
+- **[F-20] Idempotent PR label sync** (`src/deliver.sh`): `open_pr()` now applies `pr_labels` whenever an open or newly created PR URL exists, including when `PR_TREE_UNCHANGED=true` (missing target-repo labels still warn without failing delivery). Removed unused `pr_mutated` variable (`SC2034`).
+
+### Changed
+- **Immutable Supply-Chain Pinning**: pinned both `sync_direct` and `sync_pr` in `.github/workflows/sync-reusable.yml` to the frozen `v1.2.1` runtime commit `80e51fdc5de79df99e58049564b4c5e433b56395` (`action.yml` and `src/` are byte-for-byte identical to `v1.2.1`). Updated `README.md` and all 4 `examples/*.yml` files to `@v1.2.1`.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

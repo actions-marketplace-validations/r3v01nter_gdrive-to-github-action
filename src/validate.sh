@@ -192,7 +192,9 @@ if items:
     print(json.dumps(items, separators=(",", ":")))
 PYPAT
   )"; then
-    fail_with "INVALID_INPUT" "Invalid ${label} (check control characters, max 100 rules, and max 256 chars per rule)."
+    emit_output "error_code" "INVALID_INPUT"
+    echo "::error::Invalid ${label} (check control characters, max 100 rules, and max 256 chars per rule)." >&2
+    exit 1
   fi
   printf '%s' "${parsed}"
 }

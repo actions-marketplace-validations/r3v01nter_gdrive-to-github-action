@@ -1,5 +1,11 @@
 name: Live E2E (Manual Sandbox)
 
+# Manual GitHub Environment setup checklist for `e2e-sandbox`:
+# 1. Configure required reviewers so external/unintended runs cannot trigger.
+# 2. Restrict deployment branches to `main`.
+# 3. Store dedicated read-only secrets (`E2E_GDRIVE_SA_JSON`, `E2E_GDRIVE_FOLDER_ID`)
+#    on the `e2e-sandbox` environment (never grant write access to personal Drive folders).
+
 on:
   workflow_dispatch:
     inputs:
@@ -16,6 +22,7 @@ jobs:
   check-secrets:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    environment: e2e-sandbox
     timeout-minutes: 5
     permissions:
       contents: read

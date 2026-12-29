@@ -273,7 +273,20 @@ if ! printf '%s\n' "${SA_MASK_LOG}" | grep -Fq '::add-mask::pk_line%252'; then
   echo "::error::[FAIL] SA private_key line 2 was not escaped and masked"
   exit 1
 fi
+if ! printf '%s\n' "${SA_MASK_LOG}" | grep -Fq '::add-mask::pk_line_1\npk_line%252'; then
+  echo "::error::[FAIL] SA JSON-escaped private_key was not masked: ${SA_MASK_LOG}"
+  exit 1
+fi
 echo "[PASS] f17-token-redaction-escaping-and-sa-pk"
+
+# 18. Task #21: .gitea, .forgejo, .buildkite target_subdir blocked
+assert_fail "protected-gitea-target-subdir" "protected directory" "PROTECTED_PATH_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".gitea/workflows"
+assert_fail "protected-forgejo-target-subdir" "protected directory" "PROTECTED_PATH_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".forgejo/workflows"
+assert_fail "protected-buildkite-target-subdir" "protected directory" "PROTECTED_PATH_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".buildkite"
+echo "[PASS] task21-ci-dirs-target-subdir-blocked"
 
 # 17. Task #20: empty {}, unclosed [, valid [a-z].md, allow_build_config_files, new protected target_subdirs, CONFIRM_DEL escaping
 assert_fail "patterns-empty-braces-blocked" "Invalid include_patterns" "INVALID_INPUT" \

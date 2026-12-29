@@ -1,0 +1,203 @@
+"""Tiered path policies, Windows/bidi safety, symlink checks, and collision registration."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path, PurePosixPath
+from typing import Iterable, List, Optional, Tuple
+
+from .constants import (
+    AGENT_CONFIG_DIRS,
+    AGENT_CONFIG_FILES,
+    BIDI_CONTROL_CHARS,
+    BUILD_CONFIG_FILES,
+    PERMANENT_PROTECTED_NAMES,
+    WINDOWS_FORBIDDEN_CHARS,
+    WINDOWS_RESERVED_NAMES,
+    GuardrailError,
+)
+from .encoding import collision_key, format_display_path
+
+
+def has_permanent_protected_part(parts: Iterable[str]) -> bool:
+    low_parts = [part.lower() for part in parts]
+    if any(p in PERMANENT_PROTECTED_NAMES for p in low_parts):
+        return True
+    if low_parts and low_parts[-1].endswith(".code-workspace"):
+        return True
+    for idx in range(len(low_parts) - 1):
+        if low_parts[idx] == ".pip" and low_parts[idx + 1] == "pip.conf":
+            return True
+    return False
+
+
+def is_agent_config_path(parts: Tuple[str, ...]) -> bool:
+    if not parts:
+        return False
+    if any(part.lower() in AGENT_CONFIG_DIRS for part in parts):
+        return True
+    return parts[-1].lower() in AGENT_CONFIG_FILES
+
+
+def is_build_config_path(parts: Tuple[str, ...]) -> bool:
+    if not parts:
+        return False
+    low_parts = [part.lower() for part in parts]
+    if low_parts[-1] in BUILD_CONFIG_FILES:
+        return True
+    for idx in range(len(low_parts) - 1):
+        if low_parts[idx] == ".cargo" and low_parts[idx + 1] == "config.toml":
+            return True
+    return False
+
+
+def find_windows_unsafe_reason(parts: Iterable[str]) -> Optional[str]:
+    for part in parts:
+        if any(
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or (0x80 <= ord(ch) <= 0x9F)
+            or ch in BIDI_CONTROL_CHARS
+            or ch in WINDOWS_FORBIDDEN_CHARS
+            for ch in part
+        ):
+            return "contains forbidden Windows/control/bidi character"
+        if part.endswith(" ") or part.endswith("."):
+            return "ends with trailing space or dot"
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if stem in WINDOWS_RESERVED_NAMES:
+            return f"uses reserved Windows device name ({stem})"
+    return None
+
+
+def dir_prefixes(rel_posix: str) -> List[str]:
+    parts = PurePosixPath(rel_posix).parts[:-1]
+    prefixes: List[str] = []
+    cur = ""
+    for part in parts:
+        cur = f"{cur}/{part}" if cur else part
+        prefixes.append(cur)
+    return prefixes
+
+
+def ensure_parent_dirs(
+    target: Path,
+    stage_root: Path,
+    rel_posix: str,
+    show_names: bool,
+) -> None:
+    cur = target.parent
+    to_check: List[Path] = []
+    while cur != stage_root and stage_root in cur.parents:
+        to_check.append(cur)
+        cur = cur.parent
+    for anc in reversed(to_check):
+        if anc.exists() and not anc.is_dir():
+            rel_disp = format_display_path(rel_posix, show_names)
+            anc_disp = format_display_path(anc.relative_to(stage_root).as_posix(), show_names)
+            raise GuardrailError(
+                f"[PATH_COLLISION] {rel_disp} conflicts with existing file at parent path {anc_disp}",
+                error_code="PATH_COLLISION",
+            )
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+
+def register_staged_path(
+    rel_posix: str,
+    source_label: str,
+    staged_exact: dict[str, str],
+    staged_lower: dict[str, Tuple[str, str]],
+    staged_dirs_lower: dict[str, str],
+    target: Path,
+    show_names: bool,
+) -> None:
+    rel_disp = format_display_path(rel_posix, show_names)
+    src_disp = format_display_path(source_label, show_names)
+
+    for d_prefix in dir_prefixes(rel_posix):
+        d_key = collision_key(d_prefix)
+        if d_key in staged_dirs_lower and staged_dirs_lower[d_key] != d_prefix:
+            prev_dir_disp = format_display_path(staged_dirs_lower[d_key], show_names)
+            d_disp = format_display_path(d_prefix, show_names)
+            raise GuardrailError(
+                f"[DIR_CASE_COLLISION] directory {d_disp} ({src_disp}) conflicts with {prev_dir_disp}",
+                error_code="CASE_COLLISION",
+            )
+        staged_dirs_lower[d_key] = d_prefix
+
+    if rel_posix in staged_exact:
+        prev_src_disp = format_display_path(staged_exact[rel_posix], show_names)
+        raise GuardrailError(
+            f"[PATH_COLLISION] {rel_disp} from {src_disp} would overwrite existing staged file from {prev_src_disp}",
+            error_code="PATH_COLLISION",
+        )
+    rel_key = collision_key(rel_posix)
+    if rel_key in staged_lower and staged_lower[rel_key][0] != rel_posix:
+        prev_path, prev_src = staged_lower[rel_key]
+        prev_disp = format_display_path(prev_path, show_names)
+        prev_src_disp = format_display_path(prev_src, show_names)
+        raise GuardrailError(
+            f"[CASE_COLLISION] {rel_disp} ({src_disp}) conflicts with {prev_disp} ({prev_src_disp})",
+            error_code="CASE_COLLISION",
+        )
+    if target.exists():
+        raise GuardrailError(
+            f"[PATH_COLLISION] {rel_disp} from {src_disp} conflicts with an existing destination entry",
+            error_code="PATH_COLLISION",
+        )
+    staged_exact[rel_posix] = source_label
+    staged_lower[rel_key] = (rel_posix, source_label)
+
+
+def check_target_ancestors(repo_root: Path, target_root: Path, show_names: bool) -> None:
+    """Walk target_root's ancestor segments under repo_root via os.scandir (O(depth))."""
+    repo_res = repo_root.resolve()
+    target_abs = Path(os.path.normpath(os.path.abspath(target_root)))
+    rel: Optional[Path] = None
+    for candidate_base in (
+        Path(os.path.normpath(os.path.abspath(repo_root))),
+        Path(os.path.normpath(os.path.abspath(repo_res))),
+    ):
+        try:
+            rel = target_abs.relative_to(candidate_base)
+            break
+        except ValueError:
+            continue
+    if rel is None or rel == Path("."):
+        return
+
+    cur = repo_res
+    for idx, segment in enumerate(rel.parts):
+        if not cur.exists() or not cur.is_dir():
+            break
+        is_last = idx == len(rel.parts) - 1
+        seg_key = collision_key(segment)
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    if collision_key(entry.name) != seg_key:
+                        continue
+                    rel_so_far = (cur / segment).relative_to(repo_res).as_posix()
+                    existing_rel = (cur / entry.name).relative_to(repo_res).as_posix()
+                    rel_disp = format_display_path(rel_so_far, show_names)
+                    ex_disp = format_display_path(existing_rel, show_names)
+                    if entry.is_symlink():
+                        raise GuardrailError(
+                            f"[PROTECTED_PATH_BLOCKED] target_subdir segment {rel_disp} traverses symlink {ex_disp}",
+                            error_code="PROTECTED_PATH_BLOCKED",
+                        )
+                    if entry.name != segment:
+                        raise GuardrailError(
+                            f"[CASE_COLLISION_WITH_REPO] target_subdir segment {rel_disp} conflicts with existing {ex_disp}",
+                            error_code="CASE_COLLISION",
+                        )
+                    if not entry.is_dir(follow_symlinks=False):
+                        kind = "target directory" if is_last else "parent directory"
+                        raise GuardrailError(
+                            f"[PATH_COLLISION] {kind} {rel_disp} conflicts with existing file {ex_disp}",
+                            error_code="PATH_COLLISION",
+                        )
+                    break
+        except FileNotFoundError:
+            break
+        cur = cur / segment

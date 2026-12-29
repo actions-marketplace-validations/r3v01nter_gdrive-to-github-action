@@ -143,6 +143,9 @@ pk = json.loads(os.environ["GDRIVE_SA_JSON"])["private_key"]
 for line in pk.splitlines():
     if line:
         print(line)
+escaped = json.dumps(pk)[1:-1]
+if escaped:
+    print(escaped)
 PYMASKPK
   )
 fi
@@ -405,7 +408,7 @@ else
     fail_with "INVALID_INPUT" "Invalid target_subdir containing '..': ${CLEAN_SUBDIR}"
   fi
   CLEAN_SUBDIR_LOWER="$(printf '%s' "${CLEAN_SUBDIR}" | tr '[:upper:]' '[:lower:]')"
-  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv|\.circleci|\.zed|\.gitconfig|\.lldbinit|\.pre-commit-config\.yaml|\.gitlab-ci\.yml|jenkinsfile)(/|$)' || \
+  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.gitea|\.forgejo|\.buildkite|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv|\.circleci|\.zed|\.gitconfig|\.lldbinit|\.pre-commit-config\.yaml|\.gitlab-ci\.yml|jenkinsfile)(/|$)' || \
      printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '\.code-workspace(/|$)' || \
      printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)\.pip/pip\.conf(/|$)'; then
     fail_with "PROTECTED_PATH_BLOCKED" "target_subdir cannot point into protected directory: ${CLEAN_SUBDIR}"

@@ -1223,6 +1223,175 @@ class GuardrailsTestSuite(unittest.TestCase):
                     self._run_case(setup_w)
                 self.assertEqual(ctx3.exception.error_code, "WINDOWS_UNSAFE_FILENAME")
 
+    def test_task21_sfx_zip_all_exts_recursive_containers_and_offset_magics(self):
+        def _zip_bytes(entries: dict[str, bytes]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            return buf.getvalue()
+
+        plain_zip = _zip_bytes({"hello.txt": b"clean"})
+        secret_zip = _zip_bytes({"leak.txt": ("tok=" + FAKE_GH).encode("utf-8")})
+
+        # Disguised ZIPs including prepended text/binary SFX ZIPs across text & jar extensions
+        sfx_cases = (
+            ("bundle.md", plain_zip),
+            ("bundle_sfx.md", b"# Markdown intro\nSome prose before zip\n" + plain_zip),
+            ("bundle_sfx.txt", b"\x00\x01\x02\x03BINARY_PREFIX" + plain_zip),
+            ("inner_sfx.jar", b"#!/bin/sh\necho sfx\n" + plain_zip),
+        )
+        for fname, blob in sfx_cases:
+            with self.subTest(disguised=fname):
+                def setup_disg(raw: pathlib.Path, target: pathlib.Path, fn=fname, b=blob):
+                    (raw / fn).write_bytes(b)
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx:
+                    self._run_case(setup_disg)
+                self.assertEqual(ctx.exception.error_code, "DISGUISED_ARCHIVE")
+
+        # Clean .docx passes deep read-only scan
+        clean_docx = _zip_bytes({"word/document.xml": b"<w:t>Hello world</w:t>"})
+        def setup_clean_docx(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "clean.docx").write_bytes(clean_docx)
+        self.assertEqual(self._run_case(setup_clean_docx).staged_count, 1)
+
+        # Spoofed/corrupt EOCD where cd_offset + cd_size exceeds file size -> CORRUPT_ZIP
+        bad_eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, 500, 500, 0)
+        def setup_bad_eocd(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "spoof.zip").write_bytes(bad_eocd)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_eocd:
+            self._run_case(setup_bad_eocd)
+        self.assertEqual(ctx_eocd.exception.error_code, "CORRUPT_ZIP")
+
+        # Depth 2/3 recursive container secret detection
+        docx_with_zip = _zip_bytes({
+            "word/document.xml": b"<w:t>innocent</w:t>",
+            "word/embeddings/inner.zip": secret_zip,
+        })
+        def setup_docx_zip(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "nested.docx").write_bytes(docx_with_zip)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_dz:
+            self._run_case(setup_docx_zip)
+        self.assertEqual(ctx_dz.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_dz.exception))
+
+        secret_docx = _zip_bytes({"word/document.xml": f"<w:t>{FAKE_GH}</w:t>".encode("utf-8")})
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("docs/secret.docx")
+            ti.size = len(secret_docx)
+            tf.addfile(ti, io.BytesIO(secret_docx))
+        def setup_targz_docx(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "pack.tar.gz").write_bytes(tar_buf.getvalue())
+        with self.assertRaises(guardrails.GuardrailError) as ctx_tgd:
+            self._run_case(setup_targz_docx)
+        self.assertEqual(ctx_tgd.exception.error_code, "SECRET_DETECTED")
+
+        def setup_gz_zip(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "wrapped.gz").write_bytes(gzip.compress(secret_zip))
+        with self.assertRaises(guardrails.GuardrailError) as ctx_gz:
+            self._run_case(setup_gz_zip)
+        self.assertEqual(ctx_gz.exception.error_code, "SECRET_DETECTED")
+
+        # Depth 4 nesting (a.gz -> b.gz -> c.gz -> d.gz) fails closed with DISGUISED_ARCHIVE
+        deep = b"harmless"
+        for _ in range(4):
+            deep = gzip.compress(deep)
+        def setup_deep_gz(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "a.gz").write_bytes(deep)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_deep:
+            self._run_case(setup_deep_gz)
+        self.assertEqual(ctx_deep.exception.error_code, "DISGUISED_ARCHIVE")
+
+        # Non-zero offset 7z and RAR magics -> UNSUPPORTED_ARCHIVE
+        for fname, blob in (
+            ("offset7z.bin", b"HEADER_PREFIX_1234" + b"7z\xbc\xaf\x27\x1c\x00\x04"),
+            ("offsetrar.bin", b"PREFIX_BYTES_" + b"Rar!\x1a\x07\x01\x00\xaa"),
+        ):
+            with self.subTest(offset_magic=fname):
+                def setup_off(raw: pathlib.Path, target: pathlib.Path, fn=fname, b=blob):
+                    (raw / fn).write_bytes(b)
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_off:
+                    self._run_case(setup_off)
+                self.assertEqual(ctx_off.exception.error_code, "UNSUPPORTED_ARCHIVE")
+
+    def test_task21_p2_glued_text_binary_zw_json_keys_paths_and_ci_dirs(self):
+        # Glued plaintext prefixes & binary zero-width obfuscation
+        glued_cases = {
+            "xbearer.txt": ("XBearer " + "x" * 28).encode("utf-8"),
+            "xpostgres.txt": ("x" + FAKE_DB).encode("utf-8"),
+            "wordghp.txt": ("word" + FAKE_GH).encode("utf-8"),
+            "png_zw_utf8.bin": b"\x89PNG\r\n\x1a\n\x00\x00" + (FAKE_GH[:3] + "\u200b" + FAKE_GH[3:]).encode("utf-8"),
+            "png_zw_u16.bin": b"\x89PNG\r\n\x1a\n\x00\x00" + (FAKE_GH[:4] + "\u200b" + FAKE_GH[4:]).encode("utf-16-le"),
+        }
+        for name, payload in glued_cases.items():
+            with self.subTest(glued=name):
+                def setup_glued(raw: pathlib.Path, target: pathlib.Path, fn=name, p=payload):
+                    (raw / fn).write_bytes(p)
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx:
+                    self._run_case(setup_glued)
+                self.assertEqual(ctx.exception.error_code, "SECRET_DETECTED")
+
+        # JSON quoted/hyphenated keys & AWS secret key assignment
+        high_ent = "Tr0ub4dor&X9!mK2qZ8w"
+        for label, body in (
+            ("json_password", json.dumps({"password": high_ent})),
+            ("json_api_key_dash", json.dumps({"api-key": high_ent})),
+            ("aws_secret", f"aws_secret_access_key={high_ent}"),
+        ):
+            with self.subTest(key_case=label):
+                def setup_jk(raw: pathlib.Path, target: pathlib.Path, b=body):
+                    (raw / "cfg.json").write_text(b, encoding="utf-8")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_jk:
+                    self._run_case(setup_jk)
+                self.assertEqual(ctx_jk.exception.error_code, "SECRET_DETECTED")
+
+        # Placeholder JSON token stays allowed
+        def setup_tok_ph(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "example.json").write_text('{"token": "your_token_here_please"}', encoding="utf-8")
+        self.assertEqual(self._run_case(setup_tok_ph).staged_count, 1)
+
+        # Extended sensitive paths
+        for sp in (".gnupg/secring.gpg", ".azure/accessTokens.json", ".composer/auth.json", ".m2/settings.xml"):
+            with self.subTest(sens_path=sp):
+                def setup_sp(raw: pathlib.Path, target: pathlib.Path, p=sp):
+                    fp = raw / p
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text("stub", encoding="utf-8")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_sp:
+                    self._run_case(setup_sp)
+                self.assertEqual(ctx_sp.exception.error_code, "SECRET_DETECTED")
+
+        # Extended CI permanent protection & build task scripts
+        for cp in (".gitea/workflows/a.yml", ".forgejo/workflows/a.yml", ".buildkite/pipeline.yml"):
+            with self.subTest(ci_dir=cp):
+                def setup_ci(raw: pathlib.Path, target: pathlib.Path, p=cp):
+                    with zipfile.ZipFile(raw / "ci.zip", "w") as zf:
+                        zf.writestr(p, "steps: []")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_ci:
+                    self._run_case(setup_ci, allow_build_config_files=True, allow_agent_config_files=True)
+                self.assertEqual(ctx_ci.exception.error_code, "PROTECTED_PATH_BLOCKED")
+
+        for bp in ("justfile", "Taskfile.yml"):
+            with self.subTest(build_task=bp):
+                def setup_bt(raw: pathlib.Path, target: pathlib.Path, p=bp):
+                    with zipfile.ZipFile(raw / "bt.zip", "w") as zf:
+                        zf.writestr(p, "default:\n\techo hi\n")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_bt:
+                    self._run_case(setup_bt, allow_build_config_files=False)
+                self.assertEqual(ctx_bt.exception.error_code, "BUILD_CONFIG_BLOCKED")
+
+        def setup_jf(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "justfile").write_text("default:\n\techo ok\n", encoding="utf-8")
+        self.assertEqual(self._run_case(setup_jf, allow_build_config_files=True).staged_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

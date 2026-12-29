@@ -227,7 +227,7 @@ open_pr() {
   fi
 
   if [ -n "${pr_url:-}" ] && [ -n "${PR_LABELS:-}" ]; then
-    local lbl_tmp lbl err_lbl safe_err_lbl
+    local lbl_tmp lbl err_lbl safe_err_lbl lbl_applied=0 lbl_failed=0
     lbl_tmp="$(mktemp)"
     if python3 - "${lbl_tmp}" << 'PYLBLPARSE'
 import json
@@ -256,13 +256,20 @@ PYLBLPARSE
       while IFS= read -r lbl || [ -n "${lbl}" ]; do
         [ -z "${lbl}" ] && continue
         err_file="$(mktemp)"
-        if ! gh pr edit "${pr_url}" --add-label="${lbl}" >/dev/null 2>"${err_file}"; then
+        if gh pr edit "${pr_url}" --add-label="${lbl}" >/dev/null 2>"${err_file}"; then
+          lbl_applied=$((lbl_applied + 1))
+        else
+          lbl_failed=$((lbl_failed + 1))
           err_lbl="$(cat "${err_file}")"
           safe_err_lbl="$(printf '%s' "${err_lbl}" | safe_log_val)"
           echo "::warning::Failed to apply label '${lbl}' to ${pr_url}: ${safe_err_lbl}"
         fi
         rm -f "${err_file}"
       done < "${lbl_tmp}"
+      echo "[INFO] PR labels summary: applied=${lbl_applied} failed=${lbl_failed}"
+      if [ "${lbl_failed}" -gt 0 ]; then
+        echo "::warning::Some PR labels failed to apply on ${pr_url} (applied=${lbl_applied}, failed=${lbl_failed})."
+      fi
     else
       echo "::warning::Skipping invalid pr_labels value; PR delivery itself succeeded."
     fi
@@ -274,6 +281,12 @@ PYLBLPARSE
     {
       echo ""
       echo "Pull Request: ${pr_url}"
+      if [ -n "${PR_LABELS:-}" ]; then
+        echo ""
+        echo "| Metric | Value |"
+        echo "| :--- | :--- |"
+        echo "| PR labels | ${lbl_applied:-0} applied, ${lbl_failed:-0} failed |"
+      fi
     } >> "${GITHUB_STEP_SUMMARY}"
   fi
 }
@@ -286,7 +299,9 @@ compute_snapshot_meta() {
   local del_list_tmp="$5"
   local base_head_sha="$6"
   local base_branch="$7"
-  python3 - "${clean_subdir}" "${target_dir}" "${stage_dir}" "${dry_run_tmp}" "${del_list_tmp}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" "${base_head_sha}" "${base_branch}" << 'PYSNAP'
+  local push_mode="$8"
+  local pr_branch="$9"
+  python3 - "${clean_subdir}" "${target_dir}" "${stage_dir}" "${dry_run_tmp}" "${del_list_tmp}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" "${base_head_sha}" "${base_branch}" "${push_mode}" "${pr_branch}" << 'PYSNAP'
 import hashlib
 import os
 import re
@@ -302,9 +317,11 @@ debug_listing = sys.argv[6].strip().lower() == "true"
 is_private = sys.argv[7].strip().lower() == "true"
 base_head_sha = sys.argv[8].strip()
 base_branch = sys.argv[9].strip()
+push_mode = sys.argv[10].strip()
+pr_branch = sys.argv[11].strip()
 
 PERMANENT_PROTECTED = frozenset({
-    ".git", ".github", ".vscode", ".devcontainer", ".idea", ".husky",
+    ".git", ".github", ".gitea", ".forgejo", ".buildkite", ".vscode", ".devcontainer", ".idea", ".husky",
     ".githooks", ".gitmodules", ".gitattributes", ".gitignore", ".envrc",
     ".direnv", ".gitconfig", ".lldbinit", ".pre-commit-config.yaml",
     ".gitlab-ci.yml", "jenkinsfile", ".circleci", ".zed",
@@ -363,6 +380,8 @@ staged.sort(key=lambda pair: pair[0].encode("utf-8"))
 h = hashlib.sha256()
 h.update(b"base_head\0" + base_head_sha.encode("ascii") + b"\n")
 h.update(b"base_branch\0" + base_branch.encode("utf-8") + b"\n")
+h.update(b"push_mode\0" + push_mode.encode("utf-8") + b"\n")
+h.update(b"pr_branch\0" + pr_branch.encode("utf-8") + b"\n")
 h.update(b"target_subdir\0" + clean_subdir.encode("utf-8") + b"\n")
 h.update(b"staged\0")
 for rel, full in staged:
@@ -463,7 +482,7 @@ stage_dir = os.path.abspath(sys.argv[1])
 count = 0
 for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
     for dn in dirnames:
-        if dn.lower() in (".git", ".github"):
+        if dn.rstrip(" .").lower() in (".git", ".github"):
             sys.stderr.write("Protected .git/.github directory found in STAGE_DIR.\n")
             sys.exit(45)
         full = os.path.join(dirpath, dn)
@@ -472,7 +491,7 @@ for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
             sys.stderr.write("Non-directory symlink/special entry found in STAGE_DIR.\n")
             sys.exit(44)
     for fn in filenames:
-        if fn.lower() in (".git", ".github"):
+        if fn.rstrip(" .").lower() in (".git", ".github"):
             sys.stderr.write("Protected .git/.github entry found in STAGE_DIR.\n")
             sys.exit(45)
         full = os.path.join(dirpath, fn)
@@ -554,10 +573,12 @@ fi
 if [ "${TARGET_REAL}" != "${REPO_REAL}" ]; then
   TARGET_REL="$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, "/"))' "${TARGET_REAL}" "${REPO_REAL}")"
   TARGET_REL_LOWER="$(printf '%s' "${TARGET_REL}" | tr '[:upper:]' '[:lower:]')"
-  if printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv)(/|$)'; then
+  if printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.gitea|\.forgejo|\.buildkite|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv|\.circleci|\.zed|\.gitconfig|\.lldbinit|\.pre-commit-config\.yaml|\.gitlab-ci\.yml|jenkinsfile)(/|$)' || \
+     printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '\.code-workspace(/|$)' || \
+     printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '(^|/)\.pip/pip\.conf(/|$)'; then
     fail_with "PROTECTED_PATH_BLOCKED" "Target directory resolves into protected directory via symlink: ${TARGET_REL}"
   fi
-  if printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq|\.opencode|\.agent|\.agents)(/|$)'; then
+  if printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq|\.opencode|\.agent|\.agents|\.trae)(/|$)'; then
     if [ "${ALLOW_AGENT_CONFIG_FILES}" != "true" ]; then
       fail_with "AGENT_CONFIG_BLOCKED" "Target directory resolves into AI agent config directory when allow_agent_config_files=false: ${TARGET_REL}"
     fi
@@ -724,6 +745,9 @@ RSYNC_PROTECT_ARGS=(
   "--filter=P /.github"
   "--filter=P **/.git"
   "--filter=P **/.github"
+  "--filter=P **/.gitea"
+  "--filter=P **/.forgejo"
+  "--filter=P **/.buildkite"
   "--filter=P **/.vscode"
   "--filter=P **/.devcontainer"
   "--filter=P **/.idea"
@@ -760,7 +784,7 @@ if [ "${DRY_RUN}" = "true" ]; then
   if [ "${MIRROR_DELETE}" = "true" ]; then
     LC_ALL=C.UTF-8 rsync -an --checksum --delete --itemize-changes --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
     PYSNAP_RC=0
-    SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${RSYNC_TARGET}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}" "${BASE_BRANCH}")" || PYSNAP_RC=$?
+    SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${RSYNC_TARGET}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}" "${BASE_BRANCH}" "${PUSH_MODE}" "${PR_BRANCH}")" || PYSNAP_RC=$?
     if [ "${PYSNAP_RC}" -ne 0 ]; then
       handle_snapshot_rc "${PYSNAP_RC}"
     fi
@@ -861,7 +885,7 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
   LC_ALL=C.UTF-8 rsync -an --checksum --delete --itemize-changes --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${TARGET_DIR}/" > "${DRY_RUN_TMP}"
   DEL_LIST_TMP="$(mktemp)"
   PYSNAP_RC=0
-  SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}" "${BASE_BRANCH}")" || PYSNAP_RC=$?
+  SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}" "${BASE_BRANCH}" "${PUSH_MODE}" "${PR_BRANCH}")" || PYSNAP_RC=$?
   if [ "${PYSNAP_RC}" -ne 0 ]; then
     handle_snapshot_rc "${PYSNAP_RC}"
   fi

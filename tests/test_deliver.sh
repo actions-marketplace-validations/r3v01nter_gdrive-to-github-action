@@ -1757,4 +1757,104 @@ OUT_M14C="${CASE_M14}/out_m14c.txt"
 [ "$(get_out "${OUT_M14C}" ignored_count)" = "1" ]
 echo "[PASS] m14-pr-title-bot-label-ls-remote-and-bytes-safe-pyignore"
 
+# --- 22. Task #21: snapshot binds push_mode & pr_branch, PR label summary counts, trailing-dot/space .github variant ---
+CASE_T21="$(setup_repo task21)"
+printf 'keep\n' > "${CASE_T21}/stage/keep.md"
+
+# 22a. F-05: PR PREVIEW token replayed under direct OR different pr_branch fails SNAPSHOT_MISMATCH
+OUT_T21P="${CASE_T21}/out_p.txt"
+: > "${OUT_T21P}"
+(
+  cd "${CASE_T21}/work"
+  env STAGE_DIR="${CASE_T21}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr PR_BRANCH="sync/branch-a" MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_T21P}" bash "${DELIVER_SH}"
+)
+T21_TOK="$(get_out "${OUT_T21P}" delete_snapshot_token)"
+T21_CNT="$(printf '%s' "${T21_TOK}" | cut -d':' -f2)"
+T21_HASH="$(printf '%s' "${T21_TOK}" | cut -d':' -f3)"
+
+OUT_T21D="${CASE_T21}/out_d.txt"
+: > "${OUT_T21D}"
+if (
+  cd "${CASE_T21}/work"
+  env STAGE_DIR="${CASE_T21}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${T21_CNT}" EXPECTED_DELETE_HASH="${T21_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_T21D}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] F-05 PR snapshot token must not replay under direct mode"
+  exit 1
+fi
+[ "$(get_out "${OUT_T21D}" error_code)" = "SNAPSHOT_MISMATCH" ]
+
+OUT_T21B="${CASE_T21}/out_b.txt"
+: > "${OUT_T21B}"
+if (
+  cd "${CASE_T21}/work"
+  env STAGE_DIR="${CASE_T21}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr PR_BRANCH="sync/branch-b" MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${T21_CNT}" EXPECTED_DELETE_HASH="${T21_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_T21B}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] F-05 PR snapshot token must not replay under different pr_branch"
+  exit 1
+fi
+[ "$(get_out "${OUT_T21B}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ -f "${CASE_T21}/work/inbox/gdrive/a.md" ]
+
+# 22b. F-20: PR label partial failure summary counts visible in logs and Step Summary
+T21_BIN="${CASE_T21}/bin"
+mkdir -p "${T21_BIN}"
+cat > "${T21_BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "list" ]; then
+  echo "https://github.com/example/repo/pull/404"
+  exit 0
+fi
+if [ "${1:-}" = "pr" ] && [ "${2:-}" = "edit" ]; then
+  if printf '%s' "$*" | grep -q 'missing'; then
+    echo "label missing" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${T21_BIN}/gh"
+OUT_T21L="${CASE_T21}/out_l.txt"
+SUM_T21L="${CASE_T21}/sum_l.md"
+: > "${OUT_T21L}"; : > "${SUM_T21L}"
+T21_LBL_LOG="$(
+  cd "${CASE_T21}/work"
+  env PATH="${T21_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="sync/branch-a" PR_BASE="main" PR_COMMIT="abc1234" \
+    PR_TREE_UNCHANGED="true" PR_LABELS='["sync","missing"]' \
+    CLEAN_SUBDIR="inbox/gdrive" GITHUB_OUTPUT="${OUT_T21L}" GITHUB_STEP_SUMMARY="${SUM_T21L}" \
+    bash "${DELIVER_SH}" --open-pr 2>&1
+)"
+printf '%s' "${T21_LBL_LOG}" | grep -q 'PR labels summary: applied=1 failed=1'
+grep -q '| PR labels | 1 applied, 1 failed |' "${SUM_T21L}"
+
+# 22c. F-08: trailing dot/space .github variants rejected in STAGE_DIR
+for bad_dir in ".github." ".github "; do
+  STAGE_BAD="${CASE_T21}/stage_bad_${#bad_dir}"
+  mkdir -p "${STAGE_BAD}/${bad_dir}"
+  printf 'x\n' > "${STAGE_BAD}/${bad_dir}/evil.yml"
+  OUT_T21G="${CASE_T21}/out_g_${#bad_dir}.txt"
+  : > "${OUT_T21G}"
+  if (
+    cd "${CASE_T21}/work"
+    env STAGE_DIR="${STAGE_BAD}" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+      PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=2 \
+      GITHUB_OUTPUT="${OUT_T21G}" bash "${DELIVER_SH}"
+  ) >/dev/null 2>&1; then
+    echo "::error::[FAIL] F-08 trailing variant '${bad_dir}' in STAGE_DIR should fail closed"
+    exit 1
+  fi
+  [ "$(get_out "${OUT_T21G}" error_code)" = "PROTECTED_PATH_BLOCKED" ]
+done
+echo "[PASS] task21-f05-f08-f20-regressions"
+
 echo "All deliver.sh end-to-end tests passed."

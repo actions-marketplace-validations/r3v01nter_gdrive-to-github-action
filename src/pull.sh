@@ -183,6 +183,9 @@ try:
         for line in pk.splitlines():
             if line:
                 print(line)
+        escaped = json.dumps(pk)[1:-1]
+        if escaped:
+            print(escaped)
 except Exception:
     sys.stderr.write("::warning::Could not parse GDRIVE_SA_JSON while masking private_key lines.\n")
     sys.exit(0)
@@ -230,9 +233,6 @@ if team_drive_id:
     lines.append(f"team_drive = {team_drive_id}")
 write_secret_file(conf_path, "\n".join(lines) + "\n")
 PYCRED
-
-rm -rf "${RAW_DIR}"
-mkdir -p "${RAW_DIR}"
 
 RCLONE_ARGS=(
   --config "${RCLONE_CONF}"

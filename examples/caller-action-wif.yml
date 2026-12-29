@@ -6,6 +6,9 @@ on:
   schedule:
     - cron: "0 6 * * *"
 
+# SECURITY: `id-token: write` applies to the ENTIRE job, not a single step.
+# Always keep this sync in its own dedicated, minimal job and never combine it
+# with untrusted third-party build, install, or test steps in the same job.
 permissions:
   contents: write
   pull-requests: write

@@ -511,4 +511,20 @@ grep -q -- '--contimeout 15s --timeout 60s --retries 3 --tpslimit 10' "${TMP_ROO
 assert_creds_cleaned "bracket_filter"
 echo "[PASS] pull-m08-m14-bracket-filter-raw-dir-and-timeouts"
 
+# 13. Task #21 F-09 / F-17: RAW_DIR stays mode 700 (no rm -rf/mkdir race) and JSON-escaped SA private_key is masked
+RAW_DIR_EMITTED="$(grep '^raw_dir=' "${TMP_ROOT}/bracket_filter/gh_out.txt" | cut -d'=' -f2-)"
+[ -d "${RAW_DIR_EMITTED}" ]
+[ "$(stat -c '%a' "${RAW_DIR_EMITTED}")" = "700" ]
+if grep -q 'rm -rf "\${RAW_DIR}"' "${PULL_SH}" && grep -q 'mkdir -p "\${RAW_DIR}"' "${PULL_SH}"; then
+  echo "::error::[FAIL] src/pull.sh still contains stale rm -rf/mkdir -p RAW_DIR race"
+  exit 1
+fi
+SA_ESC_OUT="$(run_pull "sa_esc_mask" GDRIVE_SA_JSON='{"type":"service_account","client_email":"svc@demo.iam.gserviceaccount.com","private_key":"pk_a\npk_b"}' 2>&1)"
+if ! printf '%s\n' "${SA_ESC_OUT}" | grep -Fq '::add-mask::pk_a\npk_b'; then
+  echo "::error::[FAIL] pull.sh did not mask JSON-escaped private_key"
+  exit 1
+fi
+assert_creds_cleaned "sa_esc_mask"
+echo "[PASS] pull-task21-raw-dir-700-and-json-escaped-pk-mask"
+
 echo "All pull.sh offline tests passed."

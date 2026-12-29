@@ -307,3 +307,81 @@ jobs:
           unzip -q -o "${TMP_RC}/${RCLONE_ZIP}" -d "${TMP_RC}"
           "${TMP_RC}/rclone-${RCLONE_VERSION}-${RCLONE_ARCH}/rclone" version | sed -n '1p'
           echo "[PASS] Real rclone ${RCLONE_VERSION} (${RCLONE_ARCH}) SHA-256 verified and executable."
+
+      - name: Run real rclone :local: filter integration test
+        shell: bash
+        run: |
+          set -euo pipefail
+          RCLONE_VERSION="$(sed -n 's/^RCLONE_VERSION="\([^"]*\)"$/\1/p' src/pull.sh)"
+          RCLONE_SHA256_AMD64="$(sed -n 's/^RCLONE_SHA256_AMD64="\([^"]*\)"$/\1/p' src/pull.sh)"
+          RCLONE_SHA256_ARM64="$(sed -n 's/^RCLONE_SHA256_ARM64="\([^"]*\)"$/\1/p' src/pull.sh)"
+          case "$(uname -m)" in
+            x86_64|amd64)
+              RCLONE_ARCH="linux-amd64"
+              RCLONE_SHA256="${RCLONE_SHA256_AMD64}"
+              ;;
+            aarch64|arm64)
+              RCLONE_ARCH="linux-arm64"
+              RCLONE_SHA256="${RCLONE_SHA256_ARM64}"
+              ;;
+            *)
+              echo "::error::Unsupported arch $(uname -m)"
+              exit 1
+              ;;
+          esac
+          RCLONE_ZIP="rclone-${RCLONE_VERSION}-${RCLONE_ARCH}.zip"
+          RCLONE_URL="https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/${RCLONE_ZIP}"
+          TMP_RC="${RUNNER_TEMP}/ci-rclone-local"
+          trap 'rm -rf "${TMP_RC}"' EXIT
+          mkdir -p "${TMP_RC}/src/drafts" "${TMP_RC}/dst1" "${TMP_RC}/dst2"
+          curl -fsSL --retry 3 --max-time 60 "${RCLONE_URL}" -o "${TMP_RC}/${RCLONE_ZIP}"
+          echo "${RCLONE_SHA256}  ${TMP_RC}/${RCLONE_ZIP}" | sha256sum -c -
+          unzip -q -o "${TMP_RC}/${RCLONE_ZIP}" -d "${TMP_RC}"
+          RC_BIN="${TMP_RC}/rclone-${RCLONE_VERSION}-${RCLONE_ARCH}/rclone"
+
+          printf 'zh\n' > "${TMP_RC}/src/中文笔记.md"
+          printf 'a\n' > "${TMP_RC}/src/a.md"
+          printf 'b\n' > "${TMP_RC}/src/b.md"
+          printf '12\n' > "${TMP_RC}/src/12.md"
+          printf 'tmp\n' > "${TMP_RC}/src/temp.tmp"
+          printf 'wip\n' > "${TMP_RC}/src/drafts/wip.md"
+
+          # Extract and execute the exact PYFLT compiler block from src/pull.sh (case 1: exclude + include).
+          python3 - "${TMP_RC}/filter1.txt" << 'PYEOF'
+          import pathlib, re, os
+          src = pathlib.Path("src/pull.sh").read_text(encoding="utf-8")
+          m = re.search(r"<< 'PYFLT'\n(.*?)\nPYFLT", src, re.S)
+          assert m, "PYFLT block not found in src/pull.sh"
+          os.environ["INCLUDE_PATTERNS"] = '["*.md"]'
+          os.environ["EXCLUDE_PATTERNS"] = '["*.tmp","drafts/**"]'
+          import sys
+          sys.argv = ["pyflt", sys.argv[1]]
+          exec(compile(m.group(1), "src/pull.sh:PYFLT", "exec"), {})
+          PYEOF
+
+          LSF1="$("${RC_BIN}" lsf -R --files-only --filter-from "${TMP_RC}/filter1.txt" ":local:${TMP_RC}/src" | LC_ALL=C sort)"
+          EXP1="$(printf '%s\n' "12.md" "a.md" "b.md" "中文笔记.md")"
+          [ "${LSF1}" = "${EXP1}" ] || { echo "::error::Mismatch filter1 lsf: got '${LSF1}', expected '${EXP1}'"; exit 1; }
+          "${RC_BIN}" copy --filter-from "${TMP_RC}/filter1.txt" ":local:${TMP_RC}/src" "${TMP_RC}/dst1"
+          COPY1="$(find "${TMP_RC}/dst1" -type f -printf '%P\n' | LC_ALL=C sort)"
+          [ "${COPY1}" = "${EXP1}" ] || { echo "::error::Mismatch filter1 copy: got '${COPY1}', expected '${EXP1}'"; exit 1; }
+
+          # Case 2: [a-z].md character class rule (must not be misparsed as JSON).
+          python3 - "${TMP_RC}/filter2.txt" << 'PYEOF'
+          import pathlib, re, os, sys
+          src = pathlib.Path("src/pull.sh").read_text(encoding="utf-8")
+          m = re.search(r"<< 'PYFLT'\n(.*?)\nPYFLT", src, re.S)
+          assert m, "PYFLT block not found in src/pull.sh"
+          os.environ["INCLUDE_PATTERNS"] = "[a-z].md"
+          os.environ["EXCLUDE_PATTERNS"] = ""
+          sys.argv = ["pyflt", sys.argv[1]]
+          exec(compile(m.group(1), "src/pull.sh:PYFLT", "exec"), {})
+          PYEOF
+
+          LSF2="$("${RC_BIN}" lsf -R --files-only --filter-from "${TMP_RC}/filter2.txt" ":local:${TMP_RC}/src" | LC_ALL=C sort)"
+          EXP2="$(printf '%s\n' "a.md" "b.md")"
+          [ "${LSF2}" = "${EXP2}" ] || { echo "::error::Mismatch filter2 lsf: got '${LSF2}', expected '${EXP2}'"; exit 1; }
+          "${RC_BIN}" copy --filter-from "${TMP_RC}/filter2.txt" ":local:${TMP_RC}/src" "${TMP_RC}/dst2"
+          COPY2="$(find "${TMP_RC}/dst2" -type f -printf '%P\n' | LC_ALL=C sort)"
+          [ "${COPY2}" = "${EXP2}" ] || { echo "::error::Mismatch filter2 copy: got '${COPY2}', expected '${EXP2}'"; exit 1; }
+          echo "[PASS] Real rclone :local: filter integration (Chinese, excludes, [a-z].md) matched 100%."

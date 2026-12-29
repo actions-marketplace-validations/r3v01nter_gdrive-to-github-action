@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a guardrail bypass, sync bug, or CI failure
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste real tokens, Service Account JSON keys, or private Google Drive filenames/contents.
+        For security vulnerabilities, use **GitHub Security Advisories** instead.
+  - type: input
+    id: version
+    attributes:
+      label: Action version or commit SHA
+      placeholder: e.g. 9cbceb44... (# v1.2.1)
+    validations:
+      required: true
+  - type: input
+    id: error_code
+    attributes:
+      label: error_code output (if any)
+      placeholder: e.g. DISGUISED_ARCHIVE, SNAPSHOT_MISMATCH, PULL_FAILED
+  - type: dropdown
+    id: runner
+    attributes:
+      label: Runner architecture
+      options:
+        - ubuntu-latest (amd64)
+        - ubuntu-24.04-arm (arm64)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Minimal reproduction steps
+      description: Share sanitized workflow snippet and synthetic inputs only.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

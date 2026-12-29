@@ -1,0 +1,225 @@
+"""Encoding detection, zero-width normalization, magic validators, and log escaping."""
+
+from __future__ import annotations
+
+import codecs
+import hashlib
+import re
+import unicodedata
+import zipfile
+from pathlib import Path
+from typing import Optional
+
+from .constants import (
+    BINARY_MAGICS,
+    JSON_UNICODE_ESCAPE_RE,
+    STREAM_CHUNK,
+    ZERO_WIDTH_BYTE_SEQS,
+    ZERO_WIDTH_RE,
+)
+
+
+def safe_log_str(value: str) -> str:
+    """Escape control characters/newlines and neutralize leading GitHub Actions '::' commands."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+    if cleaned.startswith("::"):
+        cleaned = "\\" + cleaned
+    return cleaned
+
+
+def format_display_path(rel_path: str, show_names: bool) -> str:
+    if show_names:
+        return safe_log_str(rel_path)
+    digest = hashlib.sha256(rel_path.encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"<redacted:{digest}>"
+
+
+def parse_bool(value: str, default: bool = False) -> bool:
+    cleaned = (value or "").strip().lower()
+    if not cleaned:
+        return default
+    if cleaned == "true":
+        return True
+    if cleaned == "false":
+        return False
+    raise ValueError(f"Invalid boolean value: {value!r}")
+
+
+def sha256_file(fp: Path, chunk_size: int = STREAM_CHUNK) -> str:
+    """Compute SHA-256 hex digest using bounded streaming reads."""
+    digest = hashlib.sha256()
+    with open(fp, "rb") as fh:
+        while True:
+            buf = fh.read(chunk_size)
+            if not buf:
+                break
+            digest.update(buf)
+    return digest.hexdigest()
+
+
+def decode_zip_name(info: zipfile.ZipInfo) -> str:
+    """Decode legacy non-UTF-8 ZIP member names via CP437 -> GBK fallback."""
+    name = info.filename
+    if (info.flag_bits & 0x800) == 0:
+        try:
+            raw_bytes = name.encode("cp437")
+            name = raw_bytes.decode("gbk")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    return name.replace("\\", "/")
+
+
+def has_real_binary_evidence(head: bytes) -> bool:
+    """Return True only when sample bytes are non-UTF-8 or exceed 10% NUL bytes."""
+    if not head:
+        return False
+    if (head.count(0) / len(head)) > 0.10:
+        return True
+    try:
+        codecs.getincrementaldecoder("utf-8")(errors="strict").decode(head, final=False)
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def is_pe_executable(head: bytes) -> bool:
+    if len(head) < 64 or head[:2] != b"MZ":
+        return False
+    e_lfanew = int.from_bytes(head[0x3C:0x40], "little")
+    return (
+        64 <= e_lfanew
+        and e_lfanew + 4 < len(head)
+        and head[e_lfanew : e_lfanew + 4] == b"PE\x00\x00"
+        and has_real_binary_evidence(head[e_lfanew + 4 :])
+    )
+
+
+def is_id3v2_audio(head: bytes) -> bool:
+    return (
+        len(head) > 10
+        and head[:3] == b"ID3"
+        and head[3] in (2, 3, 4)
+        and head[4] == 0
+        and all(b < 0x80 for b in head[6:10])
+        and has_real_binary_evidence(head[10:])
+    )
+
+
+def is_gzip_archive(head: bytes) -> bool:
+    return (
+        len(head) > 10
+        and head[:2] == b"\x1f\x8b"
+        and head[2] == 8
+        and (head[3] & 0xE0) == 0
+        and has_real_binary_evidence(head[10:])
+    )
+
+
+def is_jpeg_image(head: bytes) -> bool:
+    if len(head) <= 4 or head[:3] != b"\xff\xd8\xff":
+        return False
+    marker = head[3]
+    valid_marker = (0xE0 <= marker <= 0xEF) or marker in (0xDB, 0xFE, 0xC0, 0xC2, 0xC4, 0xDD)
+    return valid_marker and has_real_binary_evidence(head[4:])
+
+
+def is_ascii_magic_binary(head: bytes) -> bool:
+    if len(head) > 14 and head[:6] in (b"GIF87a", b"GIF89a"):
+        return has_real_binary_evidence(head[6:])
+    if len(head) > 12 and head[:4] == b"RIFF" and head[8:12] in (b"WAVE", b"WEBP", b"AVI ", b"RMID", b"RMP3"):
+        return has_real_binary_evidence(head[12:])
+    if len(head) > 28 and head[:4] == b"OggS" and head[4] == 0:
+        return has_real_binary_evidence(head[28:])
+    if len(head) > 5 and head.startswith(b"%PDF-"):
+        return has_real_binary_evidence(head[5:])
+    if len(head) > 12 and head[4:8] == b"ftyp" and int.from_bytes(head[0:4], "big") >= 16:
+        return has_real_binary_evidence(head[12:])
+    return False
+
+
+def is_known_binary_header(head: bytes) -> bool:
+    return (
+        head.startswith(BINARY_MAGICS)
+        or is_pe_executable(head)
+        or is_id3v2_audio(head)
+        or is_gzip_archive(head)
+        or is_jpeg_image(head)
+        or is_ascii_magic_binary(head)
+    )
+
+
+def detect_text_encoding(head: bytes) -> Optional[str]:
+    if head.startswith(b"\xff\xfe\x00\x00"):
+        return "utf-32-le"
+    if head.startswith(b"\x00\x00\xfe\xff"):
+        return "utf-32-be"
+    if head.startswith(b"\xff\xfe"):
+        return "utf-16-le"
+    if head.startswith(b"\xfe\xff"):
+        return "utf-16-be"
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+
+    if is_known_binary_header(head):
+        return None
+
+    if len(head) >= 8:
+        aligned = head[: (len(head) // 4) * 4]
+        n_chars = len(aligned) // 4
+        le_zero_high = sum(
+            1 for i in range(0, len(aligned), 4)
+            if aligned[i + 2] == 0 and aligned[i + 3] == 0 and aligned[i] != 0
+        )
+        be_zero_high = sum(
+            1 for i in range(0, len(aligned), 4)
+            if aligned[i] == 0 and aligned[i + 1] == 0 and aligned[i + 3] != 0
+        )
+        if le_zero_high > n_chars * 0.6:
+            return "utf-32-le"
+        if be_zero_high > n_chars * 0.6:
+            return "utf-32-be"
+
+    if len(head) >= 4:
+        aligned16 = head[: (len(head) // 2) * 2]
+        even_zero = sum(1 for i in range(0, len(aligned16), 2) if aligned16[i] == 0)
+        odd_zero = sum(1 for i in range(1, len(aligned16), 2) if aligned16[i] == 0)
+        half = len(aligned16) / 2
+        if odd_zero > half * 0.6 and even_zero < half * 0.1:
+            return "utf-16-le"
+        if even_zero > half * 0.6 and odd_zero < half * 0.1:
+            return "utf-16-be"
+
+    sample = head
+    if head.startswith((b"\x1f\x8b", b"ID3")) and len(head) > 10:
+        sample = head[10:]
+    elif head.startswith(b"\xff\xd8\xff") and len(head) > 4:
+        sample = head[4:]
+    elif head[:2] == b"MZ" and len(head) >= 64:
+        e_lfanew = int.from_bytes(head[0x3C:0x40], "little")
+        if 64 <= e_lfanew and e_lfanew + 4 < len(head) and head[e_lfanew : e_lfanew + 4] == b"PE\x00\x00":
+            sample = head[e_lfanew + 4 :]
+    if sample and (sample.count(0) / len(sample)) > 0.10:
+        return None
+    return "utf-8"
+
+
+def collision_key(value: str) -> str:
+    return unicodedata.normalize("NFC", value).casefold()
+
+
+def normalize_for_scan(text: str) -> str:
+    if not text:
+        return text
+    cleaned = ZERO_WIDTH_RE.sub("", text)
+    if "\\u" in cleaned:
+        cleaned = JSON_UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), cleaned)
+    return cleaned
+
+
+def strip_zero_width_bytes(raw_buf: bytes) -> bytes:
+    """Remove UTF-32, UTF-16, and UTF-8 zero-width byte sequences before binary string extraction."""
+    out = raw_buf
+    for seq in ZERO_WIDTH_BYTE_SEQS:
+        if seq in out:
+            out = out.replace(seq, b"")
+    return out

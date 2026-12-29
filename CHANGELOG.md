@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0] - 2026-12-28 (Unreleased)
+## [1.0.0] - 2026-12-29
 
 ### Added
 - **Composite Action & Reusable Workflow** (`action.yml`, `.github/workflows/sync-reusable.yml`):
@@ -42,5 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `sync-reusable.yml` concurrency group keys on `${{ inputs.target_branch || github.ref_name }}` to prevent cross-branch races.
 - **CI & Supply Chain**:
   - External Actions pinned to full 40-char commit SHAs.
+  - `.github/workflows/sync-reusable.yml` pinned to the frozen `v1.0.0` runtime commit `ef587ce09723c6dafd64ce004f8b38723279a1b6` (`action.yml` and `src/` are byte-for-byte identical to `v1.0.0`).
   - Pinned SHA-256 `actionlint v1.7.12` gate scanning `.github/workflows/*.yml` and `examples/*.yml`.
   - Dual-architecture CI matrix running on both `ubuntu-latest` (AMD64) and `ubuntu-24.04-arm` (ARM64).

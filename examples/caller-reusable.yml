@@ -37,8 +37,8 @@ permissions:
 
 jobs:
   sync:
-    # Pre-release tracks @main. Pin to @v1.0.0 or a full 40-char commit SHA after release.
-    uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@main
+    # Pinned to v1.0.0; pin a full 40-char commit SHA for maximum supply-chain assurance.
+    uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@v1.0.0
     with:
       target_subdir: ${{ inputs.target_subdir }}
       export_google_docs: ${{ inputs.export_google_docs }}

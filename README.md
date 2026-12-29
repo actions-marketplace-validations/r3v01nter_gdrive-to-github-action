@@ -35,7 +35,25 @@ Add this step to any workflow after checking out your repository:
     push_mode: pr
 ```
 
-Need a full workflow or a one-call wrapper for manual mobile runs? See [examples/caller-action.yml](./examples/caller-action.yml) and [examples/caller-reusable.yml](./examples/caller-reusable.yml) (backed by [.github/workflows/sync-reusable.yml](./.github/workflows/sync-reusable.yml)).
+For keyless **GCP Workload Identity Federation (WIF / OIDC)** without JSON keys (requires `id-token: write` on the caller job):
+
+```yaml
+- id: auth
+  uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+  with:
+    workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+    service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+    token_format: "access_token"
+    access_token_scopes: "https://www.googleapis.com/auth/drive.readonly"
+    create_credentials_file: false
+- uses: r3v01nter/gdrive-to-github-action@v1.1.0
+  with:
+    gdrive_access_token: ${{ steps.auth.outputs.access_token }}
+    gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+    push_mode: pr
+```
+
+Examples: [caller-action.yml](./examples/caller-action.yml) | [caller-action-wif.yml](./examples/caller-action-wif.yml) | [caller-multi-folder.yml](./examples/caller-multi-folder.yml) | [caller-reusable.yml](./examples/caller-reusable.yml) (backed by [.github/workflows/sync-reusable.yml](./.github/workflows/sync-reusable.yml)).
 
 ## Setup Requirements
 
@@ -49,11 +67,18 @@ Need a full workflow or a one-call wrapper for manual mobile runs? See [examples
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `gdrive_sa_json` | *required* | Google Cloud Service Account JSON key (`type: service_account`, `client_email`, `private_key`). |
+| `gdrive_sa_json` | `""` | Google Cloud Service Account JSON key (`type: service_account`, `client_email`, `private_key`). Mutually exclusive with `gdrive_access_token`. |
+| `gdrive_access_token` | `""` | Short-lived OAuth2 access token for keyless GCP WIF (`google-github-actions/auth`, `create_credentials_file: false`). Mutually exclusive with `gdrive_sa_json`. |
 | `gdrive_folder_id` | *required* | Google Drive folder ID (10–128 URL-safe chars). |
+| `gdrive_team_drive_id` | `""` | Optional Google Shared Drive (Team Drive) ID (8–128 URL-safe chars). |
+| `include_patterns` | `""` | Comma- or newline-separated `rclone` glob includes (brace-aware; incompatible with `mirror_delete`). |
+| `exclude_patterns` | `""` | Comma- or newline-separated `rclone` glob excludes (brace-aware; incompatible with `mirror_delete`). |
+| `dry_run` | `"false"` | Full validate/pull/guardrails + read-only diff & summary; never creates directories, commits, pushes, or opens PRs. |
 | `target_subdir` | `""` | Destination subdir (defaults to `inbox/gdrive`; `.` or `ROOT` targets repo root; nested protected dirs blocked). |
 | `target_branch` | `""` | Optional expected branch (auto-checked out by `sync-reusable.yml`; aborts on mismatch or detached HEAD). |
 | `pr_branch` | `""` | Optional deterministic PR branch for `push_mode: pr` (defaults to `sync/gdrive` or a slug per `target_subdir`). |
+| `pr_title` | `""` | Optional custom single-line PR title (max 200 chars). |
+| `pr_labels` | `""` | Optional comma-separated PR labels (max 10 labels, 50 chars each; missing labels warn without failing). |
 | `unzip_archives` | `"true"` | Safely extract `.zip` files and skip raw `.zip` archives. |
 | `export_google_docs` | `"false"` | Export native Google Docs/Sheets/Slides instead of skipping them. |
 | `google_docs_export_formats` | `"md,csv,pptx,pdf"` | Ordered export formats (Docs → `.md`, Sheets → `.csv`, Slides → `.pptx`). |
@@ -99,7 +124,7 @@ Need a full workflow or a one-call wrapper for manual mobile runs? See [examples
 - **Hardened ZIP extraction & Windows safety**: CP437→GBK Chinese filenames, traversal / drive-letter / symlink / NUL-byte blocks, corrupt/encrypted ZIP fail-closed errors, optional `skip_nested_zips`, collision rejection (loose-vs-ZIP, ZIP-vs-ZIP, duplicates, file-vs-dir), 64 KiB streaming limits (95 MiB per file / 500 MiB total), Windows invalid chars / trailing space or dot / reserved device name checks, and directory-level case-collision detection.
 - **Backdoor & IDE RCE defense**: permanently blocks `.git`, `.github`, `.vscode`, `.devcontainer`, `.idea`, `.husky`, `.githooks`, `.gitmodules`, `.gitattributes`, `.gitignore`, `.envrc`, and `.direnv` at any depth. Blocks AI rules and MCP configs (`.mcp.json`, `mcp.json`, `opencode.json`, `opencode.jsonc`, `.cursor/`, `.claude/`, `.gemini/`, `.windsurf/`, `.cline/`, `.roo/`, `.codex/`, `.continue/`, `.junie/`, `.kiro/`, `.amazonq/`, `.opencode/`, `.agent/`, `.agents/`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.roorules`, `.aider.conf.yml`) in both staged files and `target_subdir` (including resolved symlinks) unless `allow_agent_config_files: true`.
 - **Secret scanning & log hygiene**: credential filename regexes (including `rclone.conf`, `.git-credentials`, `_netrc`, `*.tfstate`, `*.tfvars`, `*.p8`, `*.ppk`, `*.ovpn`), UTF-32/UTF-16/UTF-8 detection, structural + binary-evidence checks for PE/ID3v2/gzip/JPEG/ASCII magics, single-NUL polyglot defense, 1 MiB overlapping scan across 20 secret classes, `.git`-pruned case-collision checks, workflow-command/tilde-fence sanitization, public-repo filename redaction, and zero secret echo.
-- **Secret isolation & cleanup**: Drive credentials are scoped only to `validate`/`pull` (`0600`, deleted on exit and in `always()`); `github_token` is scoped only to `deliver` (via ephemeral `GIT_ASKPASS`, never written to `.git/config`) and `open_pr`. Direct Composite Action `direct` runs need only `contents: write`. In `sync-reusable.yml`, `sync_direct` runtime tokens hold only `contents: write` while `pull-requests: write` is isolated to `sync_pr` (due to GitHub Actions `workflow_call` static validation, callers must still declare the union of permissions requested by the reusable workflow).
+- **Secret isolation & cleanup**: Drive credentials (`gdrive_sa_json` or masked `gdrive_access_token`) are scoped only to `validate`/`pull` (`0600` temp files in `RUNNER_TEMP`, deleted on exit and in `always()`, zero workspace key residue); `github_token` is scoped only to `deliver` (via ephemeral `GIT_ASKPASS`, never written to `.git/config`) and `open_pr`. Direct Composite Action `direct` runs need only `contents: write`. In `sync-reusable.yml`, `sync_direct` runtime tokens hold only `contents: write` while `pull-requests: write` is isolated to `sync_pr` and no `id-token` permission is added (due to GitHub Actions `workflow_call` static validation, callers must still declare the union of permissions requested by the reusable workflow).
 
 > **Security Boundaries & Limitations:**
 > - A passing scan does **not** guarantee files are secret-free: regexes cannot catch unknown/custom credential formats or PII (IDs, invoices, private photos).

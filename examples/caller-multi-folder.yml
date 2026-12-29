@@ -1,0 +1,77 @@
+# Example: sync multiple Google Drive folders in one workflow with isolated targets and PR branches.
+# Prefer separate Action steps over inline shell/YAML heredocs so each folder gets independent
+# guardrails, deterministic PR branches, and distinct machine-readable error_code outputs.
+name: Sync Multiple Drive Folders
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 6 * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-notes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Sync notes folder
+        id: notes
+        # Pinned to v1.1.0; Commit B updates this to v1.2.0 (or pin a full 40-char commit SHA).
+        uses: r3v01nter/gdrive-to-github-action@v1.1.0
+        with:
+          gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.GDRIVE_NOTES_FOLDER_ID }}
+          target_subdir: "docs/notes"
+          pr_branch: "sync/docs-notes"
+          include_patterns: "**/*.md,**/*.txt"
+          export_google_docs: true
+          push_mode: pr
+          pr_title: "chore(sync): update docs/notes from Google Drive"
+
+      - name: Report notes outcome
+        if: always()
+        env:
+          HAS_CHANGES: ${{ steps.notes.outputs.has_changes }}
+          PR_URL: ${{ steps.notes.outputs.pr_url }}
+          ERROR_CODE: ${{ steps.notes.outputs.error_code }}
+        run: echo "notes: has_changes=${HAS_CHANGES} pr_url=${PR_URL} error_code=${ERROR_CODE}"
+
+  sync-exports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Sync exports folder
+        id: exports
+        # Pinned to v1.1.0; Commit B updates this to v1.2.0 (or pin a full 40-char commit SHA).
+        uses: r3v01nter/gdrive-to-github-action@v1.1.0
+        with:
+          gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.GDRIVE_EXPORTS_FOLDER_ID }}
+          target_subdir: "data/exports"
+          pr_branch: "sync/data-exports"
+          exclude_patterns: "archive/**,*.tmp"
+          push_mode: pr
+          pr_title: "chore(sync): update data/exports from Google Drive"
+
+      - name: Report exports outcome
+        if: always()
+        env:
+          HAS_CHANGES: ${{ steps.exports.outputs.has_changes }}
+          PR_URL: ${{ steps.exports.outputs.pr_url }}
+          ERROR_CODE: ${{ steps.exports.outputs.error_code }}
+        run: echo "exports: has_changes=${HAS_CHANGES} pr_url=${PR_URL} error_code=${ERROR_CODE}"

@@ -1269,4 +1269,137 @@ fi
 [ -f "${CASE_DELBIND}/work/inbox/deltest/${NL_NAME}" ]
 echo "[PASS] p1-01-deletion-snapshot-content-symlink-and-newline"
 
+# --- 15. v1.2.0: dry_run zero-write (direct, pr, dirty check, mirror_delete token) & custom PR title/labels ---
+CASE_DRY="$(setup_repo dryrun)"
+printf 'dry file 1\n' > "${CASE_DRY}/stage/new_one.md"
+printf 'dry file 2\n' > "${CASE_DRY}/stage/new_two.md"
+
+# 15a. dry_run=true direct on nonexistent target_subdir never creates dir or modifies git
+OUT_DRY1="${CASE_DRY}/out_dry1.txt"
+SUM_DRY1="${CASE_DRY}/sum_dry1.md"
+: > "${OUT_DRY1}"; : > "${SUM_DRY1}"
+HEAD_BEFORE="$(git -C "${CASE_DRY}/work" rev-parse HEAD)"
+CFG_BEFORE="$(sha256sum "${CASE_DRY}/work/.git/config" | awk '{print $1}')"
+(
+  cd "${CASE_DRY}/work"
+  env STAGE_DIR="${CASE_DRY}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/dry_new" \
+    PUSH_MODE=direct DRY_RUN=true IS_PRIVATE_REPO=false DEBUG_LISTING=false \
+    STAGED_COUNT=2 STAGED_BYTES=22 GITHUB_OUTPUT="${OUT_DRY1}" GITHUB_STEP_SUMMARY="${SUM_DRY1}" \
+    bash "${DELIVER_SH}"
+)
+[ ! -e "${CASE_DRY}/work/inbox/dry_new" ]
+[ "$(git -C "${CASE_DRY}/work" rev-parse HEAD)" = "${HEAD_BEFORE}" ]
+[ "$(sha256sum "${CASE_DRY}/work/.git/config" | awk '{print $1}')" = "${CFG_BEFORE}" ]
+[ "$(get_out "${OUT_DRY1}" has_changes)" = "false" ]
+[ "$(get_out "${OUT_DRY1}" pr_ready)" = "false" ]
+grep -q 'Dry-Run Preview (Zero Write)' "${SUM_DRY1}"
+grep -q '| Planned additions | 2 |' "${SUM_DRY1}"
+grep -q 'Privacy guard: Filenames are redacted' "${SUM_DRY1}"
+if grep -q 'new_one.md' "${SUM_DRY1}"; then
+  echo "::error::[FAIL] dry_run summary leaked filename on public repo"
+  exit 1
+fi
+
+# 15b. dry_run=true pr mode leaves existing target and remote branches untouched
+printf 'modified keep\n' > "${CASE_DRY}/stage/keep.md"
+OUT_DRY2="${CASE_DRY}/out_dry2.txt"
+: > "${OUT_DRY2}"
+(
+  cd "${CASE_DRY}/work"
+  env STAGE_DIR="${CASE_DRY}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr DRY_RUN=true STAGED_COUNT=3 STAGED_BYTES=36 \
+    GITHUB_OUTPUT="${OUT_DRY2}" bash "${DELIVER_SH}"
+)
+[ "$(get_out "${OUT_DRY2}" has_changes)" = "false" ]
+[ "$(get_out "${OUT_DRY2}" pr_ready)" = "false" ]
+grep -qx 'keep' "${CASE_DRY}/work/inbox/gdrive/keep.md"
+if git --git-dir="${CASE_DRY}/remote.git" show-ref --verify --quiet refs/heads/sync/gdrive; then
+  echo "::error::[FAIL] dry_run pr mode unexpectedly pushed sync/gdrive branch"
+  exit 1
+fi
+
+# 15c. dry_run=true still rejects dirty target dir with DIRTY_WORKTREE
+printf 'dirty\n' > "${CASE_DRY}/work/inbox/gdrive/dirty.md"
+OUT_DRY3="${CASE_DRY}/out_dry3.txt"
+: > "${OUT_DRY3}"
+if (
+  cd "${CASE_DRY}/work"
+  env STAGE_DIR="${CASE_DRY}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct DRY_RUN=true STAGED_COUNT=3 STAGED_BYTES=36 \
+    GITHUB_OUTPUT="${OUT_DRY3}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] dry_run should still reject dirty target dir"
+  exit 1
+fi
+[ "$(get_out "${OUT_DRY3}" error_code)" = "DIRTY_WORKTREE" ]
+rm -f "${CASE_DRY}/work/inbox/gdrive/dirty.md"
+
+# 15d. dry_run=true + mirror_delete=true emits real 64-hex token and deletes zero files
+rm -f "${CASE_DRY}/stage/new_one.md" "${CASE_DRY}/stage/new_two.md"
+printf 'keep\n' > "${CASE_DRY}/stage/keep.md"
+OUT_DRY4="${CASE_DRY}/out_dry4.txt"
+: > "${OUT_DRY4}"
+(
+  cd "${CASE_DRY}/work"
+  env STAGE_DIR="${CASE_DRY}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW DRY_RUN=true \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_DRY4}" bash "${DELIVER_SH}"
+)
+[ "$(get_out "${OUT_DRY4}" planned_deletions)" = "3" ]
+DRY_TOK="$(get_out "${OUT_DRY4}" delete_snapshot_token)"
+if [[ ! "${DRY_TOK}" =~ ^DELETE:3:[0-9a-f]{64}$ ]]; then
+  echo "::error::[FAIL] dry_run mirror_delete emitted unexpected token: ${DRY_TOK}"
+  exit 1
+fi
+[ -f "${CASE_DRY}/work/inbox/gdrive/a.md" ] && [ -f "${CASE_DRY}/work/inbox/gdrive/测试删除.md" ]
+echo "[PASS] dry-run-zero-write-direct-pr-dirty-and-mirror-token"
+
+# 15e. Custom pr_title & pr_labels (missing label warns without failing PR delivery)
+FAKE_LBL_BIN="${CASE_DRY}/lbl_bin"
+LBL_LOG="${CASE_DRY}/lbl_gh.log"
+mkdir -p "${FAKE_LBL_BIN}"
+: > "${LBL_LOG}"
+cat > "${FAKE_LBL_BIN}/gh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "${LBL_LOG}"
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "list" ]; then
+  exit 0
+fi
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "create" ]; then
+  echo "https://github.com/example/repo/pull/105"
+  exit 0
+fi
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "edit" ]; then
+  if printf '%s' "\$*" | grep -q 'missing-lbl'; then
+    echo "'missing-lbl' not found" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${FAKE_LBL_BIN}/gh"
+
+OUT_LBL="${CASE_DRY}/out_lbl.txt"
+: > "${OUT_LBL}"
+LBL_OUT="$(
+  cd "${CASE_DRY}/work"
+  env PATH="${FAKE_LBL_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="sync/gdrive" PR_BASE="main" PR_COMMIT="abc1234" \
+    CUSTOM_PR_TITLE="chore(sync): custom Drive update" \
+    PR_LABELS='["sync","missing-lbl"]' \
+    CLEAN_SUBDIR="inbox/gdrive" GITHUB_OUTPUT="${OUT_LBL}" \
+    bash "${DELIVER_SH}" --open-pr 2>&1
+)"
+[ "$(get_out "${OUT_LBL}" pr_url)" = "https://github.com/example/repo/pull/105" ]
+grep -q -- '--title chore(sync): custom Drive update' "${LBL_LOG}"
+grep -q -- '--add-label sync' "${LBL_LOG}"
+grep -q -- '--add-label missing-lbl' "${LBL_LOG}"
+if ! printf '%s' "${LBL_OUT}" | grep -q "::warning::Failed to apply label 'missing-lbl'"; then
+  echo "::error::[FAIL] missing label did not emit ::warning:: ${LBL_OUT}"
+  exit 1
+fi
+echo "[PASS] pr-custom-title-and-nonfatal-missing-labels"
+
 echo "All deliver.sh end-to-end tests passed."

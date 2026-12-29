@@ -7,9 +7,13 @@ set -euo pipefail
 # persist-credentials: false), safe Step Summary reporting, and PR create/update.
 
 ASKPASS_FILE=""
+EMPTY_DRY_TARGET=""
 cleanup_askpass() {
   if [ -n "${ASKPASS_FILE}" ]; then
     rm -f "${ASKPASS_FILE}"
+  fi
+  if [ -n "${EMPTY_DRY_TARGET}" ]; then
+    rm -rf "${EMPTY_DRY_TARGET}"
   fi
 }
 trap cleanup_askpass EXIT
@@ -128,9 +132,14 @@ open_pr() {
     fail_with "INVALID_INPUT" "PR_HEAD, PR_COMMIT, and PR_BASE (or GITHUB_REF_NAME) must be set for --open-pr."
   fi
   local display_target="${CLEAN_SUBDIR:-.}"
+  local custom_title="${CUSTOM_PR_TITLE:-}"
+  custom_title="$(printf '%s' "${custom_title}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
   local pr_title="chore(sync): Google Drive delivery (${PR_COMMIT})"
+  if [ -n "${custom_title}" ]; then
+    pr_title="${custom_title}"
+  fi
   local pr_body="Automated sync from Google Drive (run \`${GITHUB_RUN_ID:-local}\`, commit \`${PR_COMMIT}\`, target \`${display_target}\`). Review before merging."
-  local pr_url existing_url err_file err_msg
+  local pr_url existing_url err_file err_msg pr_mutated="false"
 
   err_file="$(mktemp)"
   if ! existing_url="$(gh pr list --base "${pr_base}" --head "${PR_HEAD}" --state open --json url --jq '.[0].url // ""' 2>"${err_file}")"; then
@@ -154,6 +163,7 @@ open_pr() {
       fi
       rm -f "${err_file}"
       pr_url="${existing_url}"
+      pr_mutated="true"
       echo "[INFO] Updated existing PR: ${pr_url}"
     fi
   else
@@ -164,7 +174,45 @@ open_pr() {
       handle_gh_error "create Pull Request" "${err_msg}"
     fi
     rm -f "${err_file}"
+    pr_mutated="true"
     echo "[INFO] Created PR: ${pr_url}"
+  fi
+
+  if [ "${pr_mutated}" = "true" ] && [ -n "${PR_LABELS:-}" ]; then
+    local lbl_tmp lbl err_lbl
+    lbl_tmp="$(mktemp)"
+    if python3 - "${lbl_tmp}" << 'PYLBLPARSE'
+import json
+import os
+import sys
+
+out_path = sys.argv[1]
+raw = os.environ.get("PR_LABELS", "").strip()
+if raw.startswith("["):
+    items = json.loads(raw)
+    labels = [str(x).strip() for x in items if str(x).strip()]
+else:
+    labels = [x.strip() for x in raw.split(",") if x.strip()]
+with open(out_path, "w", encoding="utf-8") as fh:
+    for lbl in labels:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in lbl):
+            sys.exit(1)
+        fh.write(lbl + "\n")
+PYLBLPARSE
+    then
+      while IFS= read -r lbl || [ -n "${lbl}" ]; do
+        [ -z "${lbl}" ] && continue
+        err_file="$(mktemp)"
+        if ! gh pr edit "${pr_url}" --add-label "${lbl}" >/dev/null 2>"${err_file}"; then
+          err_lbl="$(cat "${err_file}")"
+          echo "::warning::Failed to apply label '${lbl}' to ${pr_url}: ${err_lbl}"
+        fi
+        rm -f "${err_file}"
+      done < "${lbl_tmp}"
+    else
+      echo "::warning::Skipping invalid pr_labels value; PR delivery itself succeeded."
+    fi
+    rm -f "${lbl_tmp}"
   fi
 
   emit_output "pr_url" "${pr_url}"
@@ -192,6 +240,7 @@ MIRROR_DELETE="${MIRROR_DELETE:-false}"
 MIRROR_DELETE_MODE="${MIRROR_DELETE_MODE:-OFF}"
 EXPECTED_DELETE_COUNT="${EXPECTED_DELETE_COUNT:-0}"
 EXPECTED_DELETE_HASH="${EXPECTED_DELETE_HASH:-}"
+DRY_RUN="${DRY_RUN:-false}"
 MAX_AGE="${MAX_AGE:-}"
 PUSH_MODE="${PUSH_MODE:-direct}"
 TARGET_BRANCH="${TARGET_BRANCH:-}"
@@ -269,23 +318,45 @@ if [ "${TARGET_REAL}" != "${REPO_REAL}" ]; then
     echo "::warning::allow_agent_config_files=true — target directory resolves into AI agent config directory: ${TARGET_REL}"
   fi
 fi
-mkdir -p "${TARGET_DIR}"
-
-# Normalize git behavior before clean-worktree verification so line-ending settings never skew status.
-git config core.autocrlf false
-git config core.quotepath false
-
-# Pre-write worktree isolation check (fail-closed before rsync touches the workspace).
-if ! git diff --cached --quiet; then
-  fail_with "DIRTY_WORKTREE" "Git index already has staged changes before sync. Commit, stash, or unstage prior changes before running this Action."
-fi
-if [ "${IS_ROOT_TARGET}" = "true" ]; then
-  if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
-    fail_with "DIRTY_WORKTREE" "Repository working tree is dirty before root sync. Clean or ignore prior files before running with target_subdir='.'/'ROOT'."
+if [ "${DRY_RUN}" = "true" ]; then
+  if [ -d "${TARGET_DIR}" ]; then
+    RSYNC_TARGET="${TARGET_DIR}"
+  else
+    EMPTY_DRY_TARGET="$(mktemp -d)"
+    RSYNC_TARGET="${EMPTY_DRY_TARGET}"
+  fi
+  GIT_RO=(git -c core.autocrlf=false -c core.quotepath=false)
+  if ! "${GIT_RO[@]}" diff --cached --quiet; then
+    fail_with "DIRTY_WORKTREE" "Git index already has staged changes before sync. Commit, stash, or unstage prior changes before running this Action."
+  fi
+  if [ "${IS_ROOT_TARGET}" = "true" ]; then
+    if [ -n "$("${GIT_RO[@]}" status --porcelain --untracked-files=all)" ]; then
+      fail_with "DIRTY_WORKTREE" "Repository working tree is dirty before root sync. Clean or ignore prior files before running with target_subdir='.'/'ROOT'."
+    fi
+  else
+    if [ -n "$("${GIT_RO[@]}" status --porcelain --untracked-files=all -- "${TARGET_DIR}")" ]; then
+      fail_with "DIRTY_WORKTREE" "Target directory '${TARGET_DIR}' contains uncommitted or untracked changes before sync."
+    fi
   fi
 else
-  if [ -n "$(git status --porcelain --untracked-files=all -- "${TARGET_DIR}")" ]; then
-    fail_with "DIRTY_WORKTREE" "Target directory '${TARGET_DIR}' contains uncommitted or untracked changes before sync."
+  mkdir -p "${TARGET_DIR}"
+  RSYNC_TARGET="${TARGET_DIR}"
+  # Normalize git behavior before clean-worktree verification so line-ending settings never skew status.
+  git config core.autocrlf false
+  git config core.quotepath false
+
+  # Pre-write worktree isolation check (fail-closed before rsync touches the workspace).
+  if ! git diff --cached --quiet; then
+    fail_with "DIRTY_WORKTREE" "Git index already has staged changes before sync. Commit, stash, or unstage prior changes before running this Action."
+  fi
+  if [ "${IS_ROOT_TARGET}" = "true" ]; then
+    if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+      fail_with "DIRTY_WORKTREE" "Repository working tree is dirty before root sync. Clean or ignore prior files before running with target_subdir='.'/'ROOT'."
+    fi
+  else
+    if [ -n "$(git status --porcelain --untracked-files=all -- "${TARGET_DIR}")" ]; then
+      fail_with "DIRTY_WORKTREE" "Target directory '${TARGET_DIR}' contains uncommitted or untracked changes before sync."
+    fi
   fi
 fi
 
@@ -293,6 +364,185 @@ PUSH_START="$(date +%s)"
 DELETE_COUNT=0
 IGNORED_COUNT=0
 CONFIRM_TOKEN=""
+
+if [ "${DRY_RUN}" = "true" ]; then
+  if [ "${MIRROR_DELETE}" = "true" ]; then
+    if [ "${IS_ROOT_TARGET}" = "true" ]; then
+      fail_with "INVALID_INPUT" "mirror_delete=true is forbidden for repository root."
+    fi
+    if [ "${STAGED_COUNT}" -eq 0 ]; then
+      fail_with "INVALID_INPUT" "mirror_delete=true refused because staged file count is 0 (safety guard against wiping target directory)."
+    fi
+  fi
+  DRY_RUN_TMP="$(mktemp)"
+  DEL_LIST_TMP="$(mktemp)"
+  if [ "${MIRROR_DELETE}" = "true" ]; then
+    LC_ALL=C.UTF-8 rsync -an --delete --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
+    PYSNAP_RC=0
+    SNAPSHOT_META="$(python3 - "${CLEAN_SUBDIR}" "${RSYNC_TARGET}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" << 'PYDRYSNAP'
+import hashlib, os, re, stat, sys
+
+clean_subdir = sys.argv[1]
+target_dir = os.path.abspath(sys.argv[2])
+stage_dir = os.path.abspath(sys.argv[3])
+dry_run_path = sys.argv[4]
+del_list_path = sys.argv[5]
+debug_listing = sys.argv[6].strip().lower() == "true"
+is_private = sys.argv[7].strip().lower() == "true"
+
+def safe_log_str(value: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+    if cleaned.startswith("::"):
+        cleaned = "\\" + cleaned
+    return cleaned
+
+def stream_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as sf:
+        while True:
+            buf = sf.read(65536)
+            if not buf:
+                break
+            digest.update(buf)
+    return digest.hexdigest()
+
+dels = set()
+with open(dry_run_path, "r", encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n")
+        if line.startswith("*deleting   "):
+            dels.add(line[12:])
+del_lines = sorted(dels, key=lambda s: s.encode("utf-8"))
+with open(del_list_path, "w", encoding="utf-8") as out_fh:
+    for item in del_lines:
+        out_fh.write(item + "\n")
+
+staged = []
+for dirpath, dirnames, filenames in os.walk(stage_dir):
+    dirnames.sort()
+    for fname in sorted(filenames):
+        full = os.path.join(dirpath, fname)
+        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
+        staged.append((rel, full))
+staged.sort(key=lambda pair: pair[0].encode("utf-8"))
+
+h = hashlib.sha256()
+h.update(b"target_subdir\0" + clean_subdir.encode("utf-8") + b"\nstaged\0")
+for rel, full in staged:
+    h.update(rel.encode("utf-8") + b"\0" + stream_sha256(full).encode("ascii") + b"\n")
+h.update(b"deletions\0")
+for item in del_lines:
+    rel_key = item[:-1] if item.endswith("/") else item
+    full = os.path.join(target_dir, rel_key)
+    if "\x00" in item or not rel_key or not os.path.lexists(full):
+        if debug_listing or is_private:
+            sys.stderr.write(f"[ERROR] Unresolvable deletion path in target directory: {safe_log_str(item)}\n")
+        else:
+            sys.stderr.write("[ERROR] Unresolvable deletion path in target directory (<redacted>; set debug_listing=true only if filenames are safe to expose).\n")
+        sys.exit(42)
+    st = os.lstat(full)
+    if stat.S_ISLNK(st.st_mode):
+        h.update(b"symlink\0" + item.encode("utf-8") + b"\0" + os.readlink(full).encode("utf-8", errors="surrogateescape") + b"\n")
+    elif stat.S_ISDIR(st.st_mode):
+        h.update(b"dir\0" + item.encode("utf-8") + b"\n")
+    elif stat.S_ISREG(st.st_mode):
+        h.update(b"file\0" + item.encode("utf-8") + b"\0" + stream_sha256(full).encode("ascii") + b"\n")
+    else:
+        h.update(b"other\0" + item.encode("utf-8") + b"\0" + str(stat.S_IFMT(st.st_mode)).encode("ascii") + b"\n")
+print(f"{len(del_lines)} {h.hexdigest()}")
+PYDRYSNAP
+    )" || PYSNAP_RC=$?
+    if [ "${PYSNAP_RC}" -ne 0 ]; then
+      rm -f "${DRY_RUN_TMP}" "${DEL_LIST_TMP}"
+      if [ "${PYSNAP_RC}" -eq 42 ]; then
+        fail_with "INVALID_INPUT" "Mirror delete snapshot aborted: one or more planned deletion paths could not be resolved literally on disk (e.g., filenames with newlines or control characters)."
+      fi
+      fail_with "INVALID_INPUT" "Mirror delete snapshot calculation failed (exit ${PYSNAP_RC})."
+    fi
+    DELETE_COUNT="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $1}')"
+    DELETE_HASH64="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $2}')"
+    CONFIRM_TOKEN="DELETE:${DELETE_COUNT}:${DELETE_HASH64}"
+  else
+    LC_ALL=C.UTF-8 rsync -an --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
+  fi
+
+  DRY_STATS="$(python3 - "${DRY_RUN_TMP}" << 'PYDRYSTAT'
+import sys
+added = 0
+updated = 0
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n")
+        if len(line) < 12 or line.startswith("*deleting   "):
+            continue
+        code = line[:11]
+        if code.startswith(">f") or code.startswith("cf") or code.startswith("cL"):
+            if code.endswith("+++++++++"):
+                added += 1
+            else:
+                updated += 1
+print(f"{added} {updated}")
+PYDRYSTAT
+  )"
+  DRY_ADDED="$(printf '%s' "${DRY_STATS}" | awk '{print $1}')"
+  DRY_UPDATED="$(printf '%s' "${DRY_STATS}" | awk '{print $2}')"
+  echo "[INFO] dry_run=true — planned adds=${DRY_ADDED}, updates=${DRY_UPDATED}, deletions=${DELETE_COUNT} (no files written, committed, or pushed)."
+  emit_output "planned_deletions" "${DELETE_COUNT}"
+  emit_output "delete_snapshot_token" "${CONFIRM_TOKEN}"
+  emit_output "ignored_count" "0"
+  emit_output "has_changes" "false"
+  emit_output "pr_ready" "false"
+  emit_output "pr_tree_unchanged" "false"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    DISPLAY_TARGET="${CLEAN_SUBDIR:-. (repository root)}"
+    {
+      echo "### Google Drive Sync — Dry-Run Preview (Zero Write)"
+      echo ""
+      echo "| Metric | Value |"
+      echo "| :--- | :--- |"
+      echo "| Target directory | \`${DISPLAY_TARGET}\` |"
+      echo "| Base branch | \`${BASE_BRANCH}\` |"
+      echo "| Push mode | \`${PUSH_MODE}\` |"
+      echo "| Staged files | ${STAGED_COUNT} |"
+      echo "| Total size (bytes) | ${STAGED_BYTES} |"
+      echo "| Planned additions | ${DRY_ADDED} |"
+      echo "| Planned updates | ${DRY_UPDATED} |"
+      echo "| Planned deletions | ${DELETE_COUNT} |"
+      if [ -n "${CONFIRM_TOKEN}" ]; then
+        echo "| Snapshot token | \`${CONFIRM_TOKEN}\` |"
+      fi
+      echo "| Action taken | None (\`dry_run=true\`; workspace untouched) |"
+      if [ "${IS_PRIVATE_REPO}" = "true" ] || [ "${DEBUG_LISTING}" = "true" ]; then
+        if [ "${DELETE_COUNT}" -gt 0 ]; then
+          echo ""
+          echo "<details><summary>Planned deletion list (${DELETE_COUNT} item(s), sorted)</summary>"
+          echo ""
+          python3 - "${DELETE_COUNT}" "${DEL_LIST_TMP}" << 'PYDRYDEL'
+import re, sys
+total = int(sys.argv[1])
+with open(sys.argv[2], "r", encoding="utf-8", errors="replace") as fh:
+    lines = [re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", r.rstrip("\r\n")) for r in fh]
+shown = lines[:500]
+max_tildes = max((len(m.group(0)) for s in shown for m in re.finditer(r"~+", s)), default=0)
+fence = "~" * max(4, max_tildes + 1)
+print(f"{fence}text")
+for s in shown:
+    print(s)
+if total > 500:
+    print(f"... (truncated; showing first 500 of {total})")
+print(fence)
+PYDRYDEL
+          echo "</details>"
+        fi
+      else
+        echo ""
+        echo "> Privacy guard: Filenames are redacted on public repositories when \`debug_listing=false\`."
+      fi
+    } >> "${GITHUB_STEP_SUMMARY}"
+  fi
+  rm -f "${DRY_RUN_TMP}" "${DEL_LIST_TMP}"
+  exit 0
+fi
 
 if [ "${MIRROR_DELETE}" = "true" ]; then
   if [ "${IS_ROOT_TARGET}" = "true" ]; then

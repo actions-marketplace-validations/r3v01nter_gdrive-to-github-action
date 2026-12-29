@@ -1,0 +1,56 @@
+# Example: keyless GCP Workload Identity Federation (WIF / OIDC) sync from a Shared Drive.
+name: Sync Shared Drive (Keyless WIF)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  sync-wif:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Mint short-lived read-only Google Drive access token
+        id: gcp_auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: "access_token"
+          access_token_scopes: "https://www.googleapis.com/auth/drive.readonly"
+          create_credentials_file: false
+
+      - name: Sync Shared Drive folder without JSON keys
+        id: gdrive
+        # Pinned to v1.1.0; Commit B updates this to v1.2.0 (or pin a full 40-char commit SHA).
+        uses: r3v01nter/gdrive-to-github-action@v1.1.0
+        with:
+          gdrive_access_token: ${{ steps.gcp_auth.outputs.access_token }}
+          gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ vars.GDRIVE_TEAM_DRIVE_ID }}
+          target_subdir: "docs/shared"
+          exclude_patterns: "drafts/**,*.tmp"
+          export_google_docs: true
+          push_mode: pr
+          pr_title: "chore(sync): update shared Drive docs"
+          pr_labels: "sync,docs"
+
+      - name: Report outcome
+        if: always()
+        env:
+          HAS_CHANGES: ${{ steps.gdrive.outputs.has_changes }}
+          PR_URL: ${{ steps.gdrive.outputs.pr_url }}
+          ERROR_CODE: ${{ steps.gdrive.outputs.error_code }}
+        run: echo "has_changes=${HAS_CHANGES} pr_url=${PR_URL} error_code=${ERROR_CODE}"

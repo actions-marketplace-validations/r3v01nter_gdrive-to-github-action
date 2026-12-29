@@ -8,6 +8,26 @@ on:
         required: false
         type: string
         default: ""
+      gdrive_team_drive_id:
+        description: "Optional Google Shared Drive (Team Drive) ID (8-128 URL-safe characters)."
+        required: false
+        type: string
+        default: ""
+      include_patterns:
+        description: "Optional comma- or newline-separated rclone glob patterns to include (incompatible with mirror_delete)."
+        required: false
+        type: string
+        default: ""
+      exclude_patterns:
+        description: "Optional comma- or newline-separated rclone glob patterns to exclude (incompatible with mirror_delete)."
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Run validate, pull, guardrails, and read-only diff/summary without modifying the repo or opening a PR."
+        required: false
+        type: boolean
+        default: false
       target_branch:
         description: "Optional target branch to check out and sync onto (defaults to triggering ref)."
         required: false
@@ -15,6 +35,16 @@ on:
         default: ""
       pr_branch:
         description: "Optional deterministic branch name for push_mode='pr' (defaults to sync/gdrive or a deterministic slug per target_subdir)."
+        required: false
+        type: string
+        default: ""
+      pr_title:
+        description: "Optional custom Pull Request title when push_mode='pr' (single line, max 200 chars)."
+        required: false
+        type: string
+        default: ""
+      pr_labels:
+        description: "Optional comma-separated Pull Request labels (max 10 labels, 50 chars each; missing labels warn without failing)."
         required: false
         type: string
         default: ""
@@ -80,7 +110,11 @@ on:
         default: ""
     secrets:
       GDRIVE_SA_JSON:
-        required: true
+        description: "Google Cloud Service Account JSON key (mutually exclusive with GDRIVE_ACCESS_TOKEN)."
+        required: false
+      GDRIVE_ACCESS_TOKEN:
+        description: "Optional pre-minted OAuth2 access token (mutually exclusive with GDRIVE_SA_JSON; no id-token permission added here)."
+        required: false
       GDRIVE_FOLDER_ID:
         required: true
       GH_TOKEN:
@@ -154,16 +188,23 @@ jobs:
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
       # so invoke this repository's root composite Action directly.
-      # Pinned to the frozen v1.1.0 runtime commit (action.yml and src/ are byte-for-byte identical to v1.1.0).
+      # Pre-v1.2.0: tracks @main during development; pin to the frozen 40-char commit SHA before tagging v1.2.0.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@af2f040e83999c553b697e5409d6c545e682be10 # v1.1.0
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
+          include_patterns: ${{ inputs.include_patterns }}
+          exclude_patterns: ${{ inputs.exclude_patterns }}
+          dry_run: ${{ inputs.dry_run }}
           target_subdir: ${{ inputs.target_subdir }}
           target_branch: ${{ inputs.target_branch }}
           pr_branch: ${{ inputs.pr_branch }}
+          pr_title: ${{ inputs.pr_title }}
+          pr_labels: ${{ inputs.pr_labels }}
           unzip_archives: ${{ inputs.unzip_archives }}
           export_google_docs: ${{ inputs.export_google_docs }}
           google_docs_export_formats: ${{ inputs.google_docs_export_formats }}
@@ -207,16 +248,23 @@ jobs:
           persist-credentials: false
           token: ${{ secrets.GH_TOKEN || github.token }}
 
-      # Pinned to the frozen v1.1.0 runtime commit (action.yml and src/ are byte-for-byte identical to v1.1.0).
+      # Pre-v1.2.0: tracks @main during development; pin to the frozen 40-char commit SHA before tagging v1.2.0.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@af2f040e83999c553b697e5409d6c545e682be10 # v1.1.0
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
+          include_patterns: ${{ inputs.include_patterns }}
+          exclude_patterns: ${{ inputs.exclude_patterns }}
+          dry_run: ${{ inputs.dry_run }}
           target_subdir: ${{ inputs.target_subdir }}
           target_branch: ${{ inputs.target_branch }}
           pr_branch: ${{ inputs.pr_branch }}
+          pr_title: ${{ inputs.pr_title }}
+          pr_labels: ${{ inputs.pr_labels }}
           unzip_archives: ${{ inputs.unzip_archives }}
           export_google_docs: ${{ inputs.export_google_docs }}
           google_docs_export_formats: ${{ inputs.google_docs_export_formats }}

@@ -8,11 +8,32 @@ branding:
 
 inputs:
   gdrive_sa_json:
-    description: "Google Cloud Service Account JSON key (grant drive.readonly on the source folder only)."
-    required: true
+    description: "Google Cloud Service Account JSON key (grant drive.readonly on the source folder only). Mutually exclusive with gdrive_access_token."
+    required: false
+    default: ""
+  gdrive_access_token:
+    description: "Short-lived OAuth2 access token for keyless GCP WIF auth (e.g. google-github-actions/auth with token_format: access_token and create_credentials_file: false). Mutually exclusive with gdrive_sa_json."
+    required: false
+    default: ""
   gdrive_folder_id:
     description: "Google Drive folder ID to pull from (10-128 URL-safe characters)."
     required: true
+  gdrive_team_drive_id:
+    description: "Optional Google Shared Drive (Team Drive) ID (8-128 URL-safe characters)."
+    required: false
+    default: ""
+  include_patterns:
+    description: "Optional comma- or newline-separated rclone glob patterns to include (e.g. 'drafts/**,*.md'). Cannot be combined with mirror_delete."
+    required: false
+    default: ""
+  exclude_patterns:
+    description: "Optional comma- or newline-separated rclone glob patterns to exclude (e.g. '*.tmp,private/**'). Cannot be combined with mirror_delete."
+    required: false
+    default: ""
+  dry_run:
+    description: "Run validate, pull, guardrails, and read-only diff/summary without modifying the workspace, committing, pushing, or opening a PR."
+    required: false
+    default: "false"
   target_subdir:
     description: "Destination subdir in the repo (defaults to 'inbox/gdrive'; pass '.' or 'ROOT' for repo root)."
     required: false
@@ -23,6 +44,14 @@ inputs:
     default: ""
   pr_branch:
     description: "Optional deterministic branch name for push_mode='pr' (defaults to sync/gdrive or a deterministic slug per target_subdir)."
+    required: false
+    default: ""
+  pr_title:
+    description: "Optional custom Pull Request title when push_mode='pr' (single line, max 200 chars)."
+    required: false
+    default: ""
+  pr_labels:
+    description: "Optional comma-separated Pull Request labels (max 10 labels, 50 chars each; missing labels warn without failing)."
     required: false
     default: ""
   unzip_archives:
@@ -118,10 +147,17 @@ runs:
       shell: bash
       env:
         GDRIVE_SA_JSON: ${{ inputs.gdrive_sa_json }}
+        GDRIVE_ACCESS_TOKEN: ${{ inputs.gdrive_access_token }}
         GDRIVE_FOLDER_ID: ${{ inputs.gdrive_folder_id }}
+        RAW_TEAM_DRIVE_ID: ${{ inputs.gdrive_team_drive_id }}
+        RAW_INCLUDE_PATTERNS: ${{ inputs.include_patterns }}
+        RAW_EXCLUDE_PATTERNS: ${{ inputs.exclude_patterns }}
+        RAW_DRY_RUN: ${{ inputs.dry_run }}
         INPUT_TARGET_SUBDIR: ${{ inputs.target_subdir }}
         RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
         RAW_PR_BRANCH: ${{ inputs.pr_branch }}
+        RAW_PR_TITLE: ${{ inputs.pr_title }}
+        RAW_PR_LABELS: ${{ inputs.pr_labels }}
         RAW_UNZIP_ARCHIVES: ${{ inputs.unzip_archives }}
         RAW_EXPORT_GOOGLE_DOCS: ${{ inputs.export_google_docs }}
         RAW_EXPORT_FORMATS: ${{ inputs.google_docs_export_formats }}
@@ -144,7 +180,12 @@ runs:
       shell: bash
       env:
         GDRIVE_SA_JSON: ${{ inputs.gdrive_sa_json }}
+        GDRIVE_ACCESS_TOKEN: ${{ inputs.gdrive_access_token }}
+        AUTH_MODE: ${{ steps.validate.outputs.auth_mode }}
         GDRIVE_FOLDER_ID: ${{ inputs.gdrive_folder_id }}
+        TEAM_DRIVE_ID: ${{ steps.validate.outputs.team_drive_id }}
+        INCLUDE_PATTERNS: ${{ steps.validate.outputs.include_patterns }}
+        EXCLUDE_PATTERNS: ${{ steps.validate.outputs.exclude_patterns }}
         EXPORT_GOOGLE_DOCS: ${{ steps.validate.outputs.export_google_docs }}
         GOOGLE_DOCS_EXPORT_FORMATS: ${{ steps.validate.outputs.google_docs_export_formats }}
         DEBUG_LISTING: ${{ steps.validate.outputs.debug_listing }}
@@ -190,6 +231,7 @@ runs:
         MIRROR_DELETE_MODE: ${{ steps.validate.outputs.mirror_delete_mode }}
         EXPECTED_DELETE_COUNT: ${{ steps.validate.outputs.expected_delete_count }}
         EXPECTED_DELETE_HASH: ${{ steps.validate.outputs.expected_delete_hash }}
+        DRY_RUN: ${{ steps.validate.outputs.dry_run }}
         MAX_AGE: ${{ steps.validate.outputs.max_age }}
         PUSH_MODE: ${{ steps.validate.outputs.push_mode }}
         CUSTOM_COMMIT_MSG: ${{ inputs.commit_message }}
@@ -204,7 +246,7 @@ runs:
 
     - name: Open or update Pull Request (when push_mode=pr)
       id: open_pr
-      if: steps.validate.outputs.push_mode == 'pr' && steps.deliver.outputs.pr_ready == 'true'
+      if: steps.validate.outputs.push_mode == 'pr' && steps.validate.outputs.dry_run != 'true' && steps.deliver.outputs.pr_ready == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}
@@ -212,6 +254,8 @@ runs:
         PR_BASE: ${{ steps.deliver.outputs.base_branch }}
         PR_COMMIT: ${{ steps.deliver.outputs.commit_sha }}
         PR_TREE_UNCHANGED: ${{ steps.deliver.outputs.pr_tree_unchanged }}
+        CUSTOM_PR_TITLE: ${{ steps.validate.outputs.pr_title }}
+        PR_LABELS: ${{ steps.validate.outputs.pr_labels }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
       run: |
         set -euo pipefail
@@ -223,5 +267,5 @@ runs:
       if: always()
       shell: bash
       run: |
-        rm -f "${RUNNER_TEMP}/gdrive-sa.json" "${RUNNER_TEMP}/rclone.conf" "${RUNNER_TEMP}/gdrive_lsf.txt"
+        rm -f "${RUNNER_TEMP}/gdrive-sa.json" "${RUNNER_TEMP}/rclone.conf" "${RUNNER_TEMP}/rclone-filter.txt" "${RUNNER_TEMP}/gdrive_lsf.txt"
         rm -rf "${RUNNER_TEMP}/rclone-dl" "${RUNNER_TEMP}/rclone-bin" "${RUNNER_TEMP}/gdrive_raw" "${RUNNER_TEMP}/gdrive_stage"

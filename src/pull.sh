@@ -28,15 +28,56 @@ fail_with() {
   exit 1
 }
 
+if [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
+  if [[ "${GDRIVE_ACCESS_TOKEN}" != *$'\n'* && "${GDRIVE_ACCESS_TOKEN}" != *$'\r'* ]]; then
+    echo "::add-mask::${GDRIVE_ACCESS_TOKEN}"
+  fi
+fi
+
 if [ -z "${RUNNER_TEMP:-}" ]; then
   fail_with "INVALID_INPUT" "RUNNER_TEMP must be set."
 fi
-if [ -z "${GDRIVE_SA_JSON:-}" ] || [ -z "${GDRIVE_FOLDER_ID:-}" ]; then
-  fail_with "INVALID_INPUT" "Missing required GDRIVE_SA_JSON or GDRIVE_FOLDER_ID."
+if [ -z "${GDRIVE_FOLDER_ID:-}" ]; then
+  fail_with "INVALID_INPUT" "Missing required GDRIVE_FOLDER_ID."
+fi
+
+SA_NONEMPTY=false
+TOK_NONEMPTY=false
+if printf '%s' "${GDRIVE_SA_JSON:-}" | grep -q '[^[:space:]]'; then
+  SA_NONEMPTY=true
+fi
+if printf '%s' "${GDRIVE_ACCESS_TOKEN:-}" | grep -q '[^[:space:]]'; then
+  TOK_NONEMPTY=true
+fi
+
+RESOLVED_AUTH_MODE="${AUTH_MODE:-}"
+if [ -z "${RESOLVED_AUTH_MODE}" ]; then
+  if [ "${SA_NONEMPTY}" = "true" ] && [ "${TOK_NONEMPTY}" = "true" ]; then
+    fail_with "INVALID_INPUT" "Provide exactly one of GDRIVE_SA_JSON or GDRIVE_ACCESS_TOKEN (both were set)."
+  elif [ "${TOK_NONEMPTY}" = "true" ]; then
+    RESOLVED_AUTH_MODE="access_token"
+  elif [ "${SA_NONEMPTY}" = "true" ]; then
+    RESOLVED_AUTH_MODE="service_account"
+  else
+    fail_with "INVALID_INPUT" "Missing required GDRIVE_SA_JSON or GDRIVE_ACCESS_TOKEN."
+  fi
+fi
+
+if [ "${RESOLVED_AUTH_MODE}" = "service_account" ]; then
+  if [ "${SA_NONEMPTY}" != "true" ]; then
+    fail_with "INVALID_INPUT" "Missing required GDRIVE_SA_JSON for auth_mode=service_account."
+  fi
+elif [ "${RESOLVED_AUTH_MODE}" = "access_token" ]; then
+  if [ "${TOK_NONEMPTY}" != "true" ]; then
+    fail_with "INVALID_INPUT" "Missing required GDRIVE_ACCESS_TOKEN for auth_mode=access_token."
+  fi
+else
+  fail_with "INVALID_INPUT" "Unsupported auth_mode='${RESOLVED_AUTH_MODE}'."
 fi
 
 SA_FILE="${RUNNER_TEMP}/gdrive-sa.json"
 RCLONE_CONF="${RUNNER_TEMP}/rclone.conf"
+FILTER_FILE="${RUNNER_TEMP}/rclone-filter.txt"
 RCLONE_DL="${RUNNER_TEMP}/rclone-dl"
 RCLONE_BIN_DIR="${RUNNER_TEMP}/rclone-bin"
 RCLONE_BIN="${RCLONE_BIN_DIR}/rclone"
@@ -44,7 +85,7 @@ RAW_DIR="${RUNNER_TEMP}/gdrive_raw"
 LSF_FILE="${RUNNER_TEMP}/gdrive_lsf.txt"
 
 cleanup() {
-  rm -f "${SA_FILE}" "${RCLONE_CONF}" "${LSF_FILE}"
+  rm -f "${SA_FILE}" "${RCLONE_CONF}" "${FILTER_FILE}" "${LSF_FILE}"
   rm -rf "${RCLONE_DL}"
 }
 trap cleanup EXIT
@@ -94,19 +135,53 @@ if [ "${DEBUG_LISTING:-false}" = "true" ]; then
   echo "[DEBUG] CLEAN_FOLDER_ID length: ${#CLEAN_FOLDER_ID}"
 fi
 
+CLEAN_TEAM_DRIVE_ID="$(printf '%s' "${TEAM_DRIVE_ID:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+if [ -n "${CLEAN_TEAM_DRIVE_ID}" ] && ! printf '%s' "${CLEAN_TEAM_DRIVE_ID}" | grep -Eq '^[A-Za-z0-9_-]{8,128}$'; then
+  fail_with "INVALID_INPUT" "Invalid TEAM_DRIVE_ID format (expected 8-128 URL-safe chars)."
+fi
+
 # Ensure credential files are owner-only from creation (0600)
 (
   umask 077
-  printf '%s' "${GDRIVE_SA_JSON}" > "${SA_FILE}"
-  chmod 600 "${SA_FILE}"
+  if [ "${RESOLVED_AUTH_MODE}" = "service_account" ]; then
+    printf '%s' "${GDRIVE_SA_JSON}" > "${SA_FILE}"
+    chmod 600 "${SA_FILE}"
 
-  cat > "${RCLONE_CONF}" <<EOF
+    cat > "${RCLONE_CONF}" <<EOF
 [gdrive_outbox]
 type = drive
 scope = drive.readonly
 service_account_file = ${SA_FILE}
 root_folder_id = ${CLEAN_FOLDER_ID}
 EOF
+  else
+    TOKEN_JSON="$(python3 - << 'PYTOKCFG'
+import datetime
+import json
+import os
+import sys
+
+tok = os.environ["GDRIVE_ACCESS_TOKEN"]
+if len(tok) < 20 or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ('"', "\\") for ch in tok):
+    sys.exit(1)
+expiry = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%SZ")
+sys.stdout.write(json.dumps({"access_token": tok, "token_type": "Bearer", "expiry": expiry}, separators=(",", ":")))
+PYTOKCFG
+    )" || {
+      echo "::error::Invalid GDRIVE_ACCESS_TOKEN format." >&2
+      exit 1
+    }
+    cat > "${RCLONE_CONF}" <<EOF
+[gdrive_outbox]
+type = drive
+scope = drive.readonly
+token = ${TOKEN_JSON}
+root_folder_id = ${CLEAN_FOLDER_ID}
+EOF
+  fi
+  if [ -n "${CLEAN_TEAM_DRIVE_ID}" ]; then
+    printf 'team_drive = %s\n' "${CLEAN_TEAM_DRIVE_ID}" >> "${RCLONE_CONF}"
+  fi
   chmod 600 "${RCLONE_CONF}"
 )
 
@@ -119,6 +194,71 @@ RCLONE_ARGS=(
   --transfers 4
   --checkers 8
 )
+
+HAS_FILTERS="$(python3 - "${FILTER_FILE}" << 'PYFLT'
+import json
+import os
+import sys
+
+filter_path = sys.argv[1]
+
+def load_list(env_name: str) -> list[str]:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return []
+    if raw.startswith("["):
+        data = json.loads(raw)
+        if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+            sys.exit(2)
+        return [x.strip() for x in data if x.strip()]
+    items = []
+    for line in raw.splitlines():
+        buf, depth = [], 0
+        for ch in line:
+            if ch == "{":
+                depth += 1
+                buf.append(ch)
+            elif ch == "}":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    items.append(part)
+                buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            items.append(tail)
+    return items
+
+includes = load_list("INCLUDE_PATTERNS")
+excludes = load_list("EXCLUDE_PATTERNS")
+for p in includes + excludes:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p):
+        sys.exit(3)
+
+if not includes and not excludes:
+    print("false")
+    sys.exit(0)
+
+fd = os.open(filter_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    for pat in excludes:
+        fh.write(f"- {pat}\n")
+    if includes:
+        for pat in includes:
+            fh.write(f"+ {pat}\n")
+        fh.write("- **\n")
+print("true")
+PYFLT
+)" || fail_with "INVALID_INPUT" "Failed to compile include_patterns/exclude_patterns into rclone filter file."
+
+if [ "${HAS_FILTERS}" = "true" ]; then
+  echo "[INFO] Applying fine-grained rclone --filter-from rules."
+  RCLONE_ARGS+=(--filter-from "${FILTER_FILE}")
+fi
 
 EXPORT_FORMATS="${GOOGLE_DOCS_EXPORT_FORMATS:-md,csv,pptx,pdf}"
 if [ "${EXPORT_GOOGLE_DOCS:-false}" = "true" ]; then

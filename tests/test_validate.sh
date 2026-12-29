@@ -161,4 +161,80 @@ assert_fail "pr-branch-matches-target-branch" "must differ from target_branch" "
   RAW_TARGET_BRANCH="main" RAW_PR_BRANCH="main"
 assert_fail "invalid-pr-branch-merge" "Invalid pr_branch" "BRANCH_SAFETY_ERROR" RAW_PR_BRANCH="42/merge"
 
+# 10. Auth mode mutual exclusion & WIF access token checks
+run_validate >/dev/null
+grep -q '^auth_mode=service_account$' "${TMP_DIR}/out.txt"
+echo "[PASS] auth-mode-defaults-to-service-account"
+
+VALID_TOK="synthetic_oauth_access_token_value_123456"
+TOK_LOG="$(run_validate GDRIVE_SA_JSON="" GDRIVE_ACCESS_TOKEN="${VALID_TOK}" 2>&1)"
+grep -q '^auth_mode=access_token$' "${TMP_DIR}/out.txt"
+if ! printf '%s' "${TOK_LOG}" | grep -Fq "::add-mask::${VALID_TOK}"; then
+  echo "::error::[FAIL] valid access token was not masked with ::add-mask::"
+  exit 1
+fi
+if grep -Fq "${VALID_TOK}" "${TMP_DIR}/out.txt"; then
+  echo "::error::[FAIL] access token leaked into GITHUB_OUTPUT"
+  exit 1
+fi
+echo "[PASS] auth-mode-access-token-masked-not-emitted"
+
+assert_fail "auth-both-empty" "Missing authentication" "INVALID_INPUT" \
+  GDRIVE_SA_JSON="" GDRIVE_ACCESS_TOKEN=""
+assert_fail "auth-both-set" "Provide exactly one" "INVALID_INPUT" \
+  GDRIVE_ACCESS_TOKEN="${VALID_TOK}"
+assert_fail "auth-token-too-short" "Invalid GDRIVE_ACCESS_TOKEN" "INVALID_INPUT" \
+  GDRIVE_SA_JSON="" GDRIVE_ACCESS_TOKEN="short_tok"
+assert_fail "auth-token-with-quote" "Invalid GDRIVE_ACCESS_TOKEN" "INVALID_INPUT" \
+  GDRIVE_SA_JSON="" GDRIVE_ACCESS_TOKEN='synthetic_token_"quoted"_12345'
+assert_fail "auth-token-with-newline" "Invalid GDRIVE_ACCESS_TOKEN" "INVALID_INPUT" \
+  GDRIVE_SA_JSON="" GDRIVE_ACCESS_TOKEN=$'synthetic_token_line1\nline2_12345'
+
+# 11. Shared Drive ID validation
+run_validate RAW_TEAM_DRIVE_ID="0ABcDeFgHiJkLmNoPqR" >/dev/null
+grep -q '^team_drive_id=0ABcDeFgHiJkLmNoPqR$' "${TMP_DIR}/out.txt"
+echo "[PASS] valid-team-drive-id"
+assert_fail "invalid-team-drive-id-short" "Invalid gdrive_team_drive_id" "INVALID_INPUT" RAW_TEAM_DRIVE_ID="short"
+assert_fail "invalid-team-drive-id-ini" "Invalid gdrive_team_drive_id" "INVALID_INPUT" RAW_TEAM_DRIVE_ID='0ABc]injected'
+assert_fail "invalid-team-drive-id-newline" "must not contain newline" "INVALID_INPUT" RAW_TEAM_DRIVE_ID=$'0ABcDeFg\nHiJk'
+
+# 12. include_patterns / exclude_patterns validation and mirror_delete mutual exclusion
+run_validate RAW_INCLUDE_PATTERNS='*.{md,txt}, drafts/**' RAW_EXCLUDE_PATTERNS=$'*.tmp\nprivate/**' >/dev/null
+grep -qxF 'include_patterns=["*.{md,txt}","drafts/**"]' "${TMP_DIR}/out.txt"
+grep -qxF 'exclude_patterns=["*.tmp","private/**"]' "${TMP_DIR}/out.txt"
+echo "[PASS] patterns-brace-aware-json-normalization"
+
+assert_fail "patterns-with-mirror-delete-blocked" "cannot be combined with include_patterns or exclude_patterns" "INVALID_INPUT" \
+  RAW_MIRROR_DELETE="true" RAW_EXCLUDE_PATTERNS="*.tmp"
+assert_fail "include-with-mirror-delete-blocked" "cannot be combined with include_patterns or exclude_patterns" "INVALID_INPUT" \
+  RAW_MIRROR_DELETE="true" RAW_INCLUDE_PATTERNS="*.md"
+assert_fail "patterns-control-char-blocked" "Invalid exclude_patterns" "INVALID_INPUT" \
+  RAW_EXCLUDE_PATTERNS=$'good\x07bad'
+MANY_RULES="$(python3 -c 'print(",".join(f"f{i}.txt" for i in range(101)))')"
+assert_fail "patterns-over-100-blocked" "Invalid include_patterns" "INVALID_INPUT" \
+  RAW_INCLUDE_PATTERNS="${MANY_RULES}"
+LONG_RULE="$(python3 -c 'print("a" * 257)')"
+assert_fail "patterns-over-256-chars-blocked" "Invalid exclude_patterns" "INVALID_INPUT" \
+  RAW_EXCLUDE_PATTERNS="${LONG_RULE}"
+
+# 13. dry_run validation
+run_validate RAW_DRY_RUN="true" >/dev/null
+grep -q '^dry_run=true$' "${TMP_DIR}/out.txt"
+assert_fail "invalid-dry-run-bool" "Invalid boolean value for dry_run" "INVALID_INPUT" RAW_DRY_RUN="maybe"
+echo "[PASS] dry-run-bool-validation"
+
+# 14. pr_title & pr_labels validation
+run_validate RAW_PR_TITLE="chore: custom sync title" RAW_PR_LABELS="sync, docs , automated" >/dev/null
+grep -qxF 'pr_title=chore: custom sync title' "${TMP_DIR}/out.txt"
+grep -qxF 'pr_labels=["sync","docs","automated"]' "${TMP_DIR}/out.txt"
+echo "[PASS] valid-pr-title-and-labels"
+
+assert_fail "pr-title-newline-blocked" "Invalid pr_title" "INVALID_INPUT" RAW_PR_TITLE=$'line1\nline2'
+LONG_TITLE="$(python3 -c 'print("t" * 201)')"
+assert_fail "pr-title-too-long-blocked" "Invalid pr_title" "INVALID_INPUT" RAW_PR_TITLE="${LONG_TITLE}"
+assert_fail "pr-labels-too-many-blocked" "Invalid pr_labels" "INVALID_INPUT" RAW_PR_LABELS="l1,l2,l3,l4,l5,l6,l7,l8,l9,l10,l11"
+LONG_LBL="$(python3 -c 'print("x" * 51)')"
+assert_fail "pr-label-too-long-blocked" "Invalid pr_labels" "INVALID_INPUT" RAW_PR_LABELS="${LONG_LBL}"
+assert_fail "pr-label-ctrl-char-blocked" "Invalid pr_labels" "INVALID_INPUT" RAW_PR_LABELS=$'ok,bad\x08lbl'
+
 echo "All validate.sh tests passed."

@@ -59,11 +59,45 @@ validate_branch_name() {
   fi
 }
 
-if [ -z "${GDRIVE_SA_JSON:-}" ]; then
-  fail_with "INVALID_INPUT" "Missing required input/secret GDRIVE_SA_JSON."
+if [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
+  if [[ "${GDRIVE_ACCESS_TOKEN}" != *$'\n'* && "${GDRIVE_ACCESS_TOKEN}" != *$'\r'* ]]; then
+    echo "::add-mask::${GDRIVE_ACCESS_TOKEN}"
+  fi
 fi
 
-if ! python3 - << 'PYSA' >/dev/null 2>&1
+SA_NONEMPTY=false
+TOK_NONEMPTY=false
+if printf '%s' "${GDRIVE_SA_JSON:-}" | grep -q '[^[:space:]]'; then
+  SA_NONEMPTY=true
+fi
+if printf '%s' "${GDRIVE_ACCESS_TOKEN:-}" | grep -q '[^[:space:]]'; then
+  TOK_NONEMPTY=true
+fi
+
+if [ "${SA_NONEMPTY}" = "true" ] && [ "${TOK_NONEMPTY}" = "true" ]; then
+  fail_with "INVALID_INPUT" "Provide exactly one of GDRIVE_SA_JSON or GDRIVE_ACCESS_TOKEN (both were set)."
+fi
+if [ "${SA_NONEMPTY}" = "false" ] && [ "${TOK_NONEMPTY}" = "false" ]; then
+  fail_with "INVALID_INPUT" "Missing authentication credentials: provide either GDRIVE_SA_JSON or GDRIVE_ACCESS_TOKEN."
+fi
+
+if [ "${TOK_NONEMPTY}" = "true" ]; then
+  if ! python3 - << 'PYTOK' >/dev/null 2>&1
+import os
+import sys
+
+tok = os.environ["GDRIVE_ACCESS_TOKEN"]
+if len(tok) < 20:
+    sys.exit(1)
+if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ('"', "\\") for ch in tok):
+    sys.exit(1)
+PYTOK
+  then
+    fail_with "INVALID_INPUT" "Invalid GDRIVE_ACCESS_TOKEN format (must be at least 20 chars with no whitespace, control chars, quotes, or backslashes)."
+  fi
+  AUTH_MODE="access_token"
+else
+  if ! python3 - << 'PYSA' >/dev/null 2>&1
 import json
 import os
 import sys
@@ -78,8 +112,10 @@ for key in ("client_email", "private_key"):
     if not isinstance(val, str) or not val.strip():
         sys.exit(1)
 PYSA
-then
-  fail_with "INVALID_INPUT" "GDRIVE_SA_JSON must be a valid Google Cloud Service Account JSON object with type='service_account', client_email, and private_key."
+  then
+    fail_with "INVALID_INPUT" "GDRIVE_SA_JSON must be a valid Google Cloud Service Account JSON object with type='service_account', client_email, and private_key."
+  fi
+  AUTH_MODE="service_account"
 fi
 
 if [ -z "${GDRIVE_FOLDER_ID:-}" ]; then
@@ -91,12 +127,81 @@ if ! printf '%s' "${CLEAN_FOLDER_ID}" | grep -Eq '^[A-Za-z0-9_-]{10,128}$'; then
   fail_with "INVALID_INPUT" "Invalid GDRIVE_FOLDER_ID format (expected Google Drive folder ID, 10-128 URL-safe chars)."
 fi
 
+if [[ "${RAW_TEAM_DRIVE_ID:-}" == *$'\n'* || "${RAW_TEAM_DRIVE_ID:-}" == *$'\r'* ]]; then
+  fail_with "INVALID_INPUT" "gdrive_team_drive_id must not contain newline characters."
+fi
+CLEAN_TEAM_DRIVE_ID="$(printf '%s' "${RAW_TEAM_DRIVE_ID:-}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+if [ -n "${CLEAN_TEAM_DRIVE_ID}" ]; then
+  if ! printf '%s' "${CLEAN_TEAM_DRIVE_ID}" | grep -Eq '^[A-Za-z0-9_-]{8,128}$'; then
+    fail_with "INVALID_INPUT" "Invalid gdrive_team_drive_id format (expected 8-128 URL-safe chars)."
+  fi
+fi
+
 UNZIP_ARCHIVES="$(normalize_bool "unzip_archives" "${RAW_UNZIP_ARCHIVES:-}" "true")"
 EXPORT_GOOGLE_DOCS="$(normalize_bool "export_google_docs" "${RAW_EXPORT_GOOGLE_DOCS:-}" "false")"
 DEBUG_LISTING="$(normalize_bool "debug_listing" "${RAW_DEBUG_LISTING:-}" "false")"
 MIRROR_DELETE="$(normalize_bool "mirror_delete" "${RAW_MIRROR_DELETE:-}" "false")"
 SKIP_NESTED_ZIPS="$(normalize_bool "skip_nested_zips" "${RAW_SKIP_NESTED_ZIPS:-}" "false")"
 ALLOW_AGENT_CONFIG_FILES="$(normalize_bool "allow_agent_config_files" "${RAW_ALLOW_AGENT_CONFIG_FILES:-}" "false")"
+DRY_RUN="$(normalize_bool "dry_run" "${RAW_DRY_RUN:-}" "false")"
+
+parse_patterns() {
+  local label="$1"
+  local raw_env="$2"
+  local parsed
+  if ! parsed="$(python3 - "${label}" "${raw_env}" << 'PYPAT'
+import json
+import os
+import sys
+
+label = sys.argv[1]
+raw = os.environ.get(sys.argv[2], "")
+items = []
+for line in raw.splitlines():
+    buf = []
+    depth = 0
+    for ch in line:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            sys.stderr.write(f"{label} contains forbidden control character\n")
+            sys.exit(1)
+        if ch == "{":
+            depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                items.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+
+if len(items) > 100:
+    sys.stderr.write(f"{label} exceeds maximum of 100 rules ({len(items)})\n")
+    sys.exit(1)
+for item in items:
+    if len(item) > 256:
+        sys.stderr.write(f"{label} rule exceeds maximum length of 256 chars\n")
+        sys.exit(1)
+if items:
+    print(json.dumps(items, separators=(",", ":")))
+PYPAT
+  )"; then
+    fail_with "INVALID_INPUT" "Invalid ${label} (check control characters, max 100 rules, and max 256 chars per rule)."
+  fi
+  printf '%s' "${parsed}"
+}
+
+CLEAN_INCLUDE_PATTERNS="$(parse_patterns "include_patterns" "RAW_INCLUDE_PATTERNS")"
+CLEAN_EXCLUDE_PATTERNS="$(parse_patterns "exclude_patterns" "RAW_EXCLUDE_PATTERNS")"
+if [ "${MIRROR_DELETE}" = "true" ] && { [ -n "${CLEAN_INCLUDE_PATTERNS}" ] || [ -n "${CLEAN_EXCLUDE_PATTERNS}" ]; }; then
+  fail_with "INVALID_INPUT" "mirror_delete=true cannot be combined with include_patterns or exclude_patterns (would delete excluded files)."
+fi
 
 CLEAN_EXPORT_FORMATS="$(printf '%s' "${RAW_EXPORT_FORMATS:-md,csv,pptx,pdf}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
 if [ -z "${CLEAN_EXPORT_FORMATS}" ]; then
@@ -250,6 +355,59 @@ if [ -n "${CLEAN_PR_BRANCH}" ]; then
   fi
 fi
 
+CLEAN_PR_TITLE=""
+if [ -n "${RAW_PR_TITLE:-}" ]; then
+  if ! CLEAN_PR_TITLE="$(python3 - << 'PYPRTITLE'
+import os
+import sys
+
+raw = os.environ.get("RAW_PR_TITLE", "")
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+    sys.stderr.write("pr_title contains control characters or newlines\n")
+    sys.exit(1)
+trimmed = raw.strip()
+if len(trimmed) > 200:
+    sys.stderr.write(f"pr_title exceeds max length of 200 chars ({len(trimmed)})\n")
+    sys.exit(1)
+sys.stdout.write(trimmed)
+PYPRTITLE
+  )"; then
+    fail_with "INVALID_INPUT" "Invalid pr_title (must be single-line, no control chars, max 200 chars)."
+  fi
+fi
+
+CLEAN_PR_LABELS=""
+if [ -n "${RAW_PR_LABELS:-}" ]; then
+  if ! CLEAN_PR_LABELS="$(python3 - << 'PYPRLBL'
+import json
+import os
+import sys
+
+raw = os.environ.get("RAW_PR_LABELS", "")
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+    sys.stderr.write("pr_labels contains control characters or newlines\n")
+    sys.exit(1)
+labels = [part.strip() for part in raw.split(",") if part.strip()]
+if len(labels) > 10:
+    sys.stderr.write(f"pr_labels exceeds max count of 10 ({len(labels)})\n")
+    sys.exit(1)
+for lbl in labels:
+    if len(lbl) > 50:
+        sys.stderr.write(f"pr_labels entry exceeds max length of 50 chars: {lbl!r}\n")
+        sys.exit(1)
+if labels:
+    sys.stdout.write(json.dumps(labels, separators=(",", ":")))
+PYPRLBL
+  )"; then
+    fail_with "INVALID_INPUT" "Invalid pr_labels (no control chars, max 10 labels, max 50 chars each)."
+  fi
+fi
+
+emit_output "auth_mode" "${AUTH_MODE}"
+emit_output "team_drive_id" "${CLEAN_TEAM_DRIVE_ID}"
+emit_output "include_patterns" "${CLEAN_INCLUDE_PATTERNS}"
+emit_output "exclude_patterns" "${CLEAN_EXCLUDE_PATTERNS}"
+emit_output "dry_run" "${DRY_RUN}"
 emit_output "unzip_archives" "${UNZIP_ARCHIVES}"
 emit_output "export_google_docs" "${EXPORT_GOOGLE_DOCS}"
 emit_output "google_docs_export_formats" "${CLEAN_EXPORT_FORMATS}"
@@ -263,6 +421,8 @@ emit_output "allow_agent_config_files" "${ALLOW_AGENT_CONFIG_FILES}"
 emit_output "push_mode" "${CLEAN_PUSH_MODE}"
 emit_output "target_branch" "${CLEAN_TARGET_BRANCH}"
 emit_output "pr_branch" "${CLEAN_PR_BRANCH}"
+emit_output "pr_title" "${CLEAN_PR_TITLE}"
+emit_output "pr_labels" "${CLEAN_PR_LABELS}"
 emit_output "exempt_gh_sha256" "${CLEAN_EXEMPT}"
 emit_output "max_age" "${CLEAN_MAX_AGE}"
 emit_output "is_root_target" "${IS_ROOT_TARGET}"

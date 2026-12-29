@@ -112,6 +112,26 @@ fi
 if [ -n "${FAKE_RCLONE_LOG:-}" ]; then
   printf '%s\n' "$*" >> "${FAKE_RCLONE_LOG}"
 fi
+if [ -n "${FAKE_CONF_DUMP:-}" ] && [ ! -f "${FAKE_CONF_DUMP}" ]; then
+  cfg=""
+  flt=""
+  args=("$@")
+  for ((i=0; i<${#args[@]}; i++)); do
+    if [ "${args[$i]}" = "--config" ] && [ $((i+1)) -lt ${#args[@]} ]; then
+      cfg="${args[$((i+1))]}"
+    elif [ "${args[$i]}" = "--filter-from" ] && [ $((i+1)) -lt ${#args[@]} ]; then
+      flt="${args[$((i+1))]}"
+    fi
+  done
+  if [ -n "${cfg}" ] && [ -f "${cfg}" ]; then
+    stat -c '%a' "${cfg}" > "${FAKE_CONF_MODE_DUMP:-/dev/null}"
+    cp "${cfg}" "${FAKE_CONF_DUMP}"
+  fi
+  if [ -n "${flt}" ] && [ -f "${flt}" ] && [ -n "${FAKE_FILTER_DUMP:-}" ]; then
+    stat -c '%a' "${flt}" > "${FAKE_FILTER_MODE_DUMP:-/dev/null}"
+    cp "${flt}" "${FAKE_FILTER_DUMP}"
+  fi
+fi
 if [ "${sub}" = "size" ]; then
   if [ -n "${FAKE_SIZE_JSON:-}" ]; then
     printf '%s\n' "${FAKE_SIZE_JSON}"
@@ -166,8 +186,8 @@ run_pull() {
 assert_creds_cleaned() {
   local case_name="$1"
   local rt="${TMP_ROOT}/${case_name}"
-  if [ -e "${rt}/gdrive-sa.json" ] || [ -e "${rt}/rclone.conf" ] || [ -e "${rt}/gdrive_lsf.txt" ]; then
-    echo "::error::[FAIL] ${case_name}: temporary credential or lsf files were not cleaned up by trap EXIT"
+  if [ -e "${rt}/gdrive-sa.json" ] || [ -e "${rt}/rclone.conf" ] || [ -e "${rt}/rclone-filter.txt" ] || [ -e "${rt}/gdrive_lsf.txt" ]; then
+    echo "::error::[FAIL] ${case_name}: temporary credential, filter, or lsf files were not cleaned up by trap EXIT"
     exit 1
   fi
 }
@@ -337,5 +357,72 @@ fi
 grep -q '^error_code=INVALID_INPUT$' "${TMP_ROOT}/bad_arch/gh_out.txt"
 assert_creds_cleaned "bad_arch"
 echo "[PASS] pull-rejects-unsupported-arch"
+
+# 7. Keyless WIF access_token mode + Shared Drive team_drive + zero token leak + 0600 cleanup
+WIF_TOK="synthetic_wif_bearer_token_9876543210"
+WIF_CONF_DUMP="${TMP_ROOT}/wif_conf.dump"
+WIF_MODE_DUMP="${TMP_ROOT}/wif_mode.dump"
+WIF_OUT="$(run_pull "wif_token" \
+  AUTH_MODE="access_token" \
+  GDRIVE_SA_JSON="" \
+  GDRIVE_ACCESS_TOKEN="${WIF_TOK}" \
+  TEAM_DRIVE_ID="0ABcDeFgHiJkLmNoPqR" \
+  FAKE_CONF_DUMP="${WIF_CONF_DUMP}" \
+  FAKE_CONF_MODE_DUMP="${WIF_MODE_DUMP}" 2>&1)"
+[ "$(cat "${WIF_MODE_DUMP}")" = "600" ]
+grep -q '^scope = drive.readonly$' "${WIF_CONF_DUMP}"
+grep -q '^team_drive = 0ABcDeFgHiJkLmNoPqR$' "${WIF_CONF_DUMP}"
+if grep -q '^service_account_file' "${WIF_CONF_DUMP}"; then
+  echo "::error::[FAIL] access_token mode must not write service_account_file"
+  exit 1
+fi
+python3 - "${WIF_CONF_DUMP}" "${WIF_TOK}" << 'PYWIFCHK'
+import datetime, json, sys
+conf_path, expected_tok = sys.argv[1], sys.argv[2]
+tok_line = None
+with open(conf_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        if line.startswith("token = "):
+            tok_line = line[len("token = "):].strip()
+assert tok_line, "missing token line in rclone.conf"
+obj = json.loads(tok_line)
+assert obj["access_token"] == expected_tok
+assert obj["token_type"] == "Bearer"
+exp = datetime.datetime.strptime(obj["expiry"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+assert exp > datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
+PYWIFCHK
+if printf '%s' "${WIF_OUT}" | grep -v '^::add-mask::' | grep -Fq "${WIF_TOK}"; then
+  echo "::error::[FAIL] WIF access token leaked outside ::add-mask:: line"
+  exit 1
+fi
+assert_creds_cleaned "wif_token"
+echo "[PASS] pull-wif-access-token-team-drive-0600-and-cleanup"
+
+# 8. include_patterns + exclude_patterns write 0600 --filter-from in exact rule order for size/lsf/copy
+FLT_DUMP="${TMP_ROOT}/flt.dump"
+FLT_MODE_DUMP="${TMP_ROOT}/flt_mode.dump"
+FLT_CONF_DUMP="${TMP_ROOT}/flt_conf.dump"
+run_pull "filters" \
+  INCLUDE_PATTERNS='["drafts/**","*.md"]' \
+  EXCLUDE_PATTERNS='["*.tmp","private/**"]' \
+  FAKE_CONF_DUMP="${FLT_CONF_DUMP}" \
+  FAKE_FILTER_DUMP="${FLT_DUMP}" \
+  FAKE_FILTER_MODE_DUMP="${FLT_MODE_DUMP}" >/dev/null 2>&1
+[ "$(cat "${FLT_MODE_DUMP}")" = "600" ]
+EXPECTED_FLT=$'- *.tmp\n- private/**\n+ drafts/**\n+ *.md\n- **'
+ACTUAL_FLT="$(cat "${FLT_DUMP}")"
+if [ "${ACTUAL_FLT}" != "${EXPECTED_FLT}" ]; then
+  echo "::error::[FAIL] unexpected filter file contents:"
+  printf 'expected:\n%s\nactual:\n%s\n' "${EXPECTED_FLT}" "${ACTUAL_FLT}"
+  exit 1
+fi
+for sub in "^size " "^lsf " "^copy "; do
+  if ! grep -E "${sub}" "${TMP_ROOT}/filters/rclone.log" | grep -q -- '--filter-from '; then
+    echo "::error::[FAIL] rclone ${sub} did not receive --filter-from"
+    exit 1
+  fi
+done
+assert_creds_cleaned "filters"
+echo "[PASS] pull-filter-from-order-0600-and-cleanup"
 
 echo "All pull.sh offline tests passed."

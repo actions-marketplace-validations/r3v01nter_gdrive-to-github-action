@@ -104,7 +104,11 @@ jobs:
                   for step in data.get("runs", {}).get("steps", []):
                       env_map = step.get("env") or {}
                       if step.get("id") not in ("validate", "pull"):
-                          if "GDRIVE_SA_JSON" in env_map or "GDRIVE_FOLDER_ID" in env_map:
+                          if (
+                              "GDRIVE_SA_JSON" in env_map
+                              or "GDRIVE_ACCESS_TOKEN" in env_map
+                              or "GDRIVE_FOLDER_ID" in env_map
+                          ):
                               errors.append(f"[SECRET_SCOPE] Drive secrets leaked into step {step.get('id')}")
                       if step.get("id") != "deliver" and "GITHUB_TOKEN" in env_map:
                           errors.append(f"[SECRET_SCOPE] GITHUB_TOKEN leaked into step {step.get('id')}")
@@ -147,6 +151,22 @@ jobs:
           pr_perms = (reusable_jobs.get("sync_pr") or {}).get("permissions")
           if pr_perms != {"contents": "write", "pull-requests": "write"}:
               errors.append(f"[PERM_SCOPE] sync_pr must have contents: write and pull-requests: write, got {pr_perms!r}")
+          if isinstance(top_perms, dict) and "id-token" in top_perms:
+              errors.append("[PERM_SCOPE] sync-reusable.yml must not declare top-level id-token permission")
+          for jname, jcfg in reusable_jobs.items():
+              jperms = (jcfg or {}).get("permissions") or {}
+              if isinstance(jperms, dict) and "id-token" in jperms:
+                  errors.append(f"[PERM_SCOPE] sync-reusable.yml job '{jname}' must not declare id-token permission")
+
+          # 3b-ii. Enforce non-secret inputs parity between action.yml and sync-reusable.yml
+          secret_backed_inputs = {"gdrive_sa_json", "gdrive_access_token", "gdrive_folder_id", "github_token"}
+          action_inputs = set((action_data.get("inputs") or {}).keys()) - secret_backed_inputs
+          wc_inputs = set(((on_block.get("workflow_call") or {}).get("inputs") or {}).keys())
+          if not action_inputs or action_inputs != wc_inputs:
+              errors.append(
+                  f"[INPUTS_DRIFT] action_only={sorted(action_inputs - wc_inputs)} "
+                  f"reusable_only={sorted(wc_inputs - action_inputs)}"
+              )
 
           # 3c. Reject stale mixed-case repository slug
           stale_slug = "Gdrive" + "-to-" + "Github-Action"

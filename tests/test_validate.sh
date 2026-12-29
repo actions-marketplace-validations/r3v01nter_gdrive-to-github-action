@@ -271,6 +271,6 @@ if ! printf '%s\n' "${SA_MASK_LOG}" | grep -Fq '::add-mask::pk_line%252'; then
   echo "::error::[FAIL] SA private_key line 2 was not escaped and masked"
   exit 1
 fi
-echo "[PASS] f17-mask-secret-escapes-and-masks-sa-private-key"
+echo "[PASS] f17-token-redaction-escaping-and-sa-pk"
 
 echo "All validate.sh tests passed."

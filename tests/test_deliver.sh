@@ -167,6 +167,9 @@ rm "${CASE_MISMATCH}/work/inbox/gdrive/a.md" "${CASE_MISMATCH}/work/inbox/gdrive
 printf 'x\n' > "${CASE_MISMATCH}/work/inbox/gdrive/x.md"
 printf 'y\n' > "${CASE_MISMATCH}/work/inbox/gdrive/y.md"
 printf 'z\n' > "${CASE_MISMATCH}/work/inbox/gdrive/z.md"
+git -C "${CASE_MISMATCH}/work" add -A
+git -C "${CASE_MISMATCH}/work" commit -q -m "replace target files before execute"
+git -C "${CASE_MISMATCH}/work" push -q origin main
 printf 'keep\n' > "${CASE_MISMATCH}/stage/keep.md"
 OUT_MM="${CASE_MISMATCH}/out_mm.txt"
 : > "${OUT_MM}"

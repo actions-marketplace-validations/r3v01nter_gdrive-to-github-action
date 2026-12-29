@@ -308,7 +308,7 @@ jobs:
           "${TMP_RC}/rclone-${RCLONE_VERSION}-${RCLONE_ARCH}/rclone" version | sed -n '1p'
           echo "[PASS] Real rclone ${RCLONE_VERSION} (${RCLONE_ARCH}) SHA-256 verified and executable."
 
-      - name: Run real rclone :local: filter integration test
+      - name: "Run real rclone :local: filter integration test"
         shell: bash
         run: |
           set -euo pipefail

@@ -43,7 +43,8 @@ jobs:
           HAS_CHANGES: ${{ steps.notes.outputs.has_changes }}
           PR_URL: ${{ steps.notes.outputs.pr_url }}
           ERROR_CODE: ${{ steps.notes.outputs.error_code }}
-        run: echo "notes: has_changes=${HAS_CHANGES} pr_url=${PR_URL} error_code=${ERROR_CODE}"
+        run: |
+          echo "notes: has_changes=${HAS_CHANGES} pr_url=${PR_URL} error_code=${ERROR_CODE}"
 
   sync-exports:
     runs-on: ubuntu-latest
@@ -74,4 +75,5 @@ jobs:
           HAS_CHANGES: ${{ steps.exports.outputs.has_changes }}
           PR_URL: ${{ steps.exports.outputs.pr_url }}
           ERROR_CODE: ${{ steps.exports.outputs.error_code }}
-        run: echo "exports: has_changes=${HAS_CHANGES} pr_url=${PR_URL} error_code=${ERROR_CODE}"
+        run: |
+          echo "exports: has_changes=${HAS_CHANGES} pr_url=${PR_URL} error_code=${ERROR_CODE}"

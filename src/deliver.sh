@@ -139,7 +139,7 @@ open_pr() {
     pr_title="${custom_title}"
   fi
   local pr_body="Automated sync from Google Drive (run \`${GITHUB_RUN_ID:-local}\`, commit \`${PR_COMMIT}\`, target \`${display_target}\`). Review before merging."
-  local pr_url existing_url err_file err_msg pr_mutated="false"
+  local pr_url existing_url err_file err_msg
 
   err_file="$(mktemp)"
   if ! existing_url="$(gh pr list --base "${pr_base}" --head "${PR_HEAD}" --state open --json url --jq '.[0].url // ""' 2>"${err_file}")"; then
@@ -163,7 +163,6 @@ open_pr() {
       fi
       rm -f "${err_file}"
       pr_url="${existing_url}"
-      pr_mutated="true"
       echo "[INFO] Updated existing PR: ${pr_url}"
     fi
   else
@@ -174,7 +173,6 @@ open_pr() {
       handle_gh_error "create Pull Request" "${err_msg}"
     fi
     rm -f "${err_file}"
-    pr_mutated="true"
     echo "[INFO] Created PR: ${pr_url}"
   fi
 

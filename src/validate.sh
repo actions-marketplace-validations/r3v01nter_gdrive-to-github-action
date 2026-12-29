@@ -27,6 +27,19 @@ fail_with() {
   exit 1
 }
 
+safe_log_val() {
+  local val="$1"
+  printf '%s' "${val}" | python3 -c '
+import re, sys
+s = sys.stdin.read()
+s = s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+s = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", s)
+if s.startswith("::"):
+    s = "\\" + s
+sys.stdout.write(s)
+'
+}
+
 normalize_bool() {
   local name="$1"
   local raw="$2"
@@ -159,6 +172,7 @@ DEBUG_LISTING="$(normalize_bool "debug_listing" "${RAW_DEBUG_LISTING:-}" "false"
 MIRROR_DELETE="$(normalize_bool "mirror_delete" "${RAW_MIRROR_DELETE:-}" "false")"
 SKIP_NESTED_ZIPS="$(normalize_bool "skip_nested_zips" "${RAW_SKIP_NESTED_ZIPS:-}" "false")"
 ALLOW_AGENT_CONFIG_FILES="$(normalize_bool "allow_agent_config_files" "${RAW_ALLOW_AGENT_CONFIG_FILES:-}" "false")"
+ALLOW_BUILD_CONFIG_FILES="$(normalize_bool "allow_build_config_files" "${RAW_ALLOW_BUILD_CONFIG_FILES:-}" "false")"
 DRY_RUN="$(normalize_bool "dry_run" "${RAW_DRY_RUN:-}" "false")"
 
 parse_patterns() {
@@ -176,11 +190,29 @@ items = []
 for line in raw.splitlines():
     buf = []
     depth = 0
+    in_bracket = False
+    escaped = False
     for ch in line:
         if ord(ch) < 0x20 or ord(ch) == 0x7F:
             sys.stderr.write(f"{label} contains forbidden control character\n")
             sys.exit(1)
-        if ch == "{":
+        if escaped:
+            escaped = False
+            buf.append(ch)
+            continue
+        if ch == "\\":
+            escaped = True
+            buf.append(ch)
+            continue
+        if in_bracket:
+            if ch == "]":
+                in_bracket = False
+            buf.append(ch)
+            continue
+        if ch == "[":
+            in_bracket = True
+            buf.append(ch)
+        elif ch == "{":
             depth += 1
             if depth > 3:
                 sys.stderr.write(f"{label} exceeds max brace nesting depth of 3\n")
@@ -202,6 +234,9 @@ for line in raw.splitlines():
     if depth != 0:
         sys.stderr.write(f"{label} contains unclosed opening brace '{{'\n")
         sys.exit(1)
+    if in_bracket:
+        sys.stderr.write(f"{label} contains unclosed character class '['\n")
+        sys.exit(1)
     tail = "".join(buf).strip()
     if tail:
         items.append(tail)
@@ -215,6 +250,47 @@ for item in items:
         sys.exit(1)
     if item.startswith(("#", ";", "+ ", "- ", "! ")):
         sys.stderr.write(f"{label} rule uses forbidden leading rclone filter modifier\n")
+        sys.exit(1)
+    depth = 0
+    in_bracket = False
+    escaped = False
+    brace_len = []
+    for ch in item:
+        if escaped:
+            escaped = False
+            if brace_len:
+                brace_len[-1] += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            if brace_len:
+                brace_len[-1] += 1
+            continue
+        if in_bracket:
+            if ch == "]":
+                in_bracket = False
+            if brace_len:
+                brace_len[-1] += 1
+            continue
+        if ch == "[":
+            in_bracket = True
+            if brace_len:
+                brace_len[-1] += 1
+        elif ch == "{":
+            depth += 1
+            brace_len.append(0)
+        elif ch == "}":
+            if brace_len.pop() == 0:
+                sys.stderr.write(f"{label} rule contains empty brace group '{{}}'\n")
+                sys.exit(1)
+            depth -= 1
+            if brace_len:
+                brace_len[-1] += 1
+        else:
+            if brace_len:
+                brace_len[-1] += 1
+    if in_bracket:
+        sys.stderr.write(f"{label} rule contains unclosed character class '['\n")
         sys.exit(1)
 if items:
     print(json.dumps(items, separators=(",", ":")))
@@ -276,7 +352,7 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
     EXPECTED_DELETE_HASH="$(printf '%s' "${CONFIRM_DEL}" | cut -d':' -f3)"
     echo "[INFO] mirror_delete=true armed for snapshot DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}"
   else
-    fail_with "INVALID_INPUT" "Invalid confirm_mirror_delete='${CONFIRM_DEL}'. Use empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_64>'."
+    fail_with "INVALID_INPUT" "Invalid confirm_mirror_delete='$(safe_log_val "${CONFIRM_DEL}")'. Use empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_64>'."
   fi
 else
   MIRROR_DELETE_MODE="OFF"
@@ -329,7 +405,9 @@ else
     fail_with "INVALID_INPUT" "Invalid target_subdir containing '..': ${CLEAN_SUBDIR}"
   fi
   CLEAN_SUBDIR_LOWER="$(printf '%s' "${CLEAN_SUBDIR}" | tr '[:upper:]' '[:lower:]')"
-  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv)(/|$)'; then
+  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv|\.circleci|\.zed|\.gitconfig|\.lldbinit|\.pre-commit-config\.yaml|\.gitlab-ci\.yml|jenkinsfile)(/|$)' || \
+     printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '\.code-workspace(/|$)' || \
+     printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)\.pip/pip\.conf(/|$)'; then
     fail_with "PROTECTED_PATH_BLOCKED" "target_subdir cannot point into protected directory: ${CLEAN_SUBDIR}"
   fi
   if ! python3 - "${CLEAN_SUBDIR}" << 'PYWIN'
@@ -356,7 +434,7 @@ PYWIN
   then
     fail_with "WINDOWS_UNSAFE_FILENAME" "target_subdir is not Windows-safe: ${CLEAN_SUBDIR}"
   fi
-  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq|\.opencode|\.agent|\.agents)(/|$)'; then
+  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq|\.opencode|\.agent|\.agents|\.trae)(/|$)'; then
     if [ "${ALLOW_AGENT_CONFIG_FILES}" != "true" ]; then
       fail_with "AGENT_CONFIG_BLOCKED" "target_subdir cannot point into AI agent config directory when allow_agent_config_files=false: ${CLEAN_SUBDIR}"
     fi
@@ -448,6 +526,7 @@ emit_output "expected_delete_count" "${EXPECTED_DELETE_COUNT}"
 emit_output "expected_delete_hash" "${EXPECTED_DELETE_HASH}"
 emit_output "skip_nested_zips" "${SKIP_NESTED_ZIPS}"
 emit_output "allow_agent_config_files" "${ALLOW_AGENT_CONFIG_FILES}"
+emit_output "allow_build_config_files" "${ALLOW_BUILD_CONFIG_FILES}"
 emit_output "push_mode" "${CLEAN_PUSH_MODE}"
 emit_output "target_branch" "${CLEAN_TARGET_BRANCH}"
 emit_output "pr_branch" "${CLEAN_PR_BRANCH}"

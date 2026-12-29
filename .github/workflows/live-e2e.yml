@@ -50,11 +50,12 @@ jobs:
     needs: check-secrets
     if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'direct' }}
     runs-on: ubuntu-latest
+    environment: e2e-sandbox
     timeout-minutes: 15
     permissions:
       contents: write
     env:
-      SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}
+      SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,7 +101,7 @@ jobs:
           mirror_delete: "false"
           github_token: ${{ github.token }}
 
-      - name: Write E2E summary
+      - name: Assert direct result and write E2E summary
         if: always()
         env:
           OUTCOME: ${{ steps.sync.outcome }}
@@ -111,6 +112,7 @@ jobs:
           COMMIT_SHA: ${{ steps.sync.outputs.commit_sha }}
           ERROR_CODE: ${{ steps.sync.outputs.error_code }}
         run: |
+          set -euo pipefail
           {
             echo "### Live E2E Result (direct)"
             echo ""
@@ -125,6 +127,18 @@ jobs:
             echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
             echo "| \`error_code\` | \`${ERROR_CODE}\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${OUTCOME}" != "success" ]; then
+            echo "::error::Expected direct E2E outcome=success, got '${OUTCOME}' (error_code='${ERROR_CODE}')."
+            exit 1
+          fi
+          if [ -n "${ERROR_CODE}" ]; then
+            echo "::error::Expected empty error_code in direct E2E, got '${ERROR_CODE}'."
+            exit 1
+          fi
+          if [ -z "${STAGED_COUNT}" ]; then
+            echo "::error::Expected non-empty staged_count in direct E2E."
+            exit 1
+          fi
 
       - name: Clean up sandbox branch
         if: always()
@@ -142,7 +156,7 @@ jobs:
               SB_STATUS="absent (no cleanup needed)"
             else
               SB_STATUS="failed"
-              echo "::warning::Failed to delete sandbox branch '${SANDBOX_BRANCH}': ${err_msg}"
+              echo "::error::Failed to delete sandbox branch '${SANDBOX_BRANCH}': ${err_msg}"
             fi
           fi
           {
@@ -152,18 +166,22 @@ jobs:
             echo "| :--- | :--- |"
             echo "| Branch \`${SANDBOX_BRANCH}\` | ${SB_STATUS} |"
           } >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${SB_STATUS}" = "failed" ]; then
+            exit 1
+          fi
 
   e2e-pr:
     needs: check-secrets
     if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'pr' }}
     runs-on: ubuntu-latest
+    environment: e2e-sandbox
     timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
     env:
-      SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}
-      PR_BRANCH: e2e/pr-${{ github.run_id }}
+      SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}-${{ github.run_attempt }}
+      PR_BRANCH: e2e/pr-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -296,7 +314,7 @@ jobs:
               if printf '%s' "${em}" | grep -Eqi 'Reference does not exist|HTTP 404|HTTP 422|Not Found'; then
                 printf '%s' "absent (no cleanup needed)"
               else
-                echo "::warning::Failed to delete sandbox branch '${br}': ${em}" >&2
+                echo "::error::Failed to delete sandbox branch '${br}': ${em}" >&2
                 printf '%s' "failed"
               fi
             fi
@@ -311,7 +329,7 @@ jobs:
               PR_STATUS="absent (already closed)"
             else
               PR_STATUS="failed"
-              echo "::warning::Failed to close sandbox PR '${PR_URL}': ${em}"
+              echo "::error::Failed to close sandbox PR '${PR_URL}': ${em}"
             fi
           fi
           PR_BR_STATUS="$(delete_branch "${PR_BRANCH}")"
@@ -325,3 +343,6 @@ jobs:
             echo "| Branch \`${PR_BRANCH}\` | ${PR_BR_STATUS} |"
             echo "| Branch \`${SANDBOX_BRANCH}\` | ${SB_BR_STATUS} |"
           } >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${PR_STATUS}" = "failed" ] || [ "${PR_BR_STATUS}" = "failed" ] || [ "${SB_BR_STATUS}" = "failed" ]; then
+            exit 1
+          fi

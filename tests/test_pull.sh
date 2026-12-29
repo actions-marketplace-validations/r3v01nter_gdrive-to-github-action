@@ -133,6 +133,10 @@ if [ -n "${FAKE_CONF_DUMP:-}" ] && [ ! -f "${FAKE_CONF_DUMP}" ]; then
   fi
 fi
 if [ "${sub}" = "size" ]; then
+  if [ -n "${FAKE_SIZE_ERR:-}" ]; then
+    printf '%s\n' "${FAKE_SIZE_ERR}" >&2
+    exit 1
+  fi
   if [ -n "${FAKE_SIZE_JSON:-}" ]; then
     printf '%s\n' "${FAKE_SIZE_JSON}"
   else
@@ -186,8 +190,8 @@ run_pull() {
 assert_creds_cleaned() {
   local case_name="$1"
   local rt="${TMP_ROOT}/${case_name}"
-  if [ -e "${rt}/gdrive-sa.json" ] || [ -e "${rt}/rclone.conf" ] || [ -e "${rt}/rclone-filter.txt" ] || [ -e "${rt}/gdrive_lsf.txt" ]; then
-    echo "::error::[FAIL] ${case_name}: temporary credential, filter, or lsf files were not cleaned up by trap EXIT"
+  if [ -e "${rt}/gdrive-sa.json" ] || [ -e "${rt}/rclone.conf" ] || [ -e "${rt}/rclone-filter.txt" ] || [ -e "${rt}/gdrive_lsf.txt" ] || [ -e "${rt}/rclone-dl" ] || [ -e "${rt}/rclone-bin" ]; then
+    echo "::error::[FAIL] ${case_name}: temporary credential, filter, lsf, or rclone dirs leaked directly in RUNNER_TEMP"
     exit 1
   fi
   if [ -n "$(find "${rt}" -maxdepth 1 -name 'gdrive-pull.*' -print -quit)" ]; then
@@ -454,5 +458,49 @@ if [ -n "$(find "${SYM_RT}" -maxdepth 1 -name 'gdrive-pull.*' -print -quit)" ]; 
   exit 1
 fi
 echo "[PASS] pull-f09-symlink-hijack-immune"
+
+# 10. M-14: NFC / casefold duplicate paths blocked
+NFC_DUP_LIST="$(python3 -c 'import unicodedata; n = unicodedata.normalize("NFC", "caf\u00e9.md"); d = unicodedata.normalize("NFD", "caf\u00e9.md"); print(n); print(d)')"
+if OUT_NFC_DUP="$(run_pull "nfc_dup" DEBUG_LISTING=false FAKE_LSF_OUT="${NFC_DUP_LIST}"$'\n' 2>&1)"; then
+  echo "::error::[FAIL] nfc_dup should have failed on NFC/NFD collision"
+  exit 1
+fi
+grep -q '^error_code=DUPLICATE_DRIVE_PATH$' "${TMP_ROOT}/nfc_dup/gh_out.txt"
+assert_creds_cleaned "nfc_dup"
+if [ -n "$(find "${TMP_ROOT}/nfc_dup" -maxdepth 1 -name 'gdrive-raw.*' -print -quit)" ]; then
+  echo "::error::[FAIL] nfc_dup left gdrive-raw.* behind after failure"
+  exit 1
+fi
+echo "[PASS] pull-m14-nfc-casefold-duplicate-blocked-and-raw-cleaned"
+
+# 11. M-14: rclone stderr redacted when debug_listing=false and classified cleanly
+if OUT_ERR_403="$(run_pull "err_403" DEBUG_LISTING=false FAKE_SIZE_ERR="HTTP 403 Forbidden: private_secret_folder.md denied" 2>&1)"; then
+  echo "::error::[FAIL] err_403 should have failed"
+  exit 1
+fi
+grep -q '^error_code=PULL_FAILED$' "${TMP_ROOT}/err_403/gh_out.txt"
+if ! printf '%s' "${OUT_ERR_403}" | grep -q 'Access denied (403)'; then
+  echo "::error::[FAIL] err_403 missing classified 403 hint: ${OUT_ERR_403}"
+  exit 1
+fi
+if printf '%s' "${OUT_ERR_403}" | grep -q 'private_secret_folder.md'; then
+  echo "::error::[FAIL] err_403 leaked filename from rclone stderr when debug_listing=false"
+  exit 1
+fi
+assert_creds_cleaned "err_403"
+echo "[PASS] pull-m14-rclone-stderr-redacted-and-classified"
+
+# 12. M-14: [a-z].md filter rule does not trigger JSON decode error; raw_dir emitted & rclone flags present
+BRACKET_FLT_DUMP="${TMP_ROOT}/bracket_flt.dump"
+run_pull "bracket_filter" \
+  INCLUDE_PATTERNS='[a-z].md' \
+  FAKE_CONF_DUMP="${TMP_ROOT}/bracket_conf.dump" \
+  FAKE_FILTER_DUMP="${BRACKET_FLT_DUMP}" \
+  FAKE_FILTER_MODE_DUMP="${TMP_ROOT}/bracket_mode.dump" >/dev/null 2>&1
+grep -qxF '+ [a-z].md' "${BRACKET_FLT_DUMP}"
+grep -q '^raw_dir=' "${TMP_ROOT}/bracket_filter/gh_out.txt"
+grep -q -- '--contimeout 15s --timeout 60s --retries 3 --tpslimit 10' "${TMP_ROOT}/bracket_filter/rclone.log"
+assert_creds_cleaned "bracket_filter"
+echo "[PASS] pull-m08-m14-bracket-filter-raw-dir-and-timeouts"
 
 echo "All pull.sh offline tests passed."

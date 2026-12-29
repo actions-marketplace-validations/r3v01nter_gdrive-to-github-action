@@ -8,12 +8,19 @@ set -euo pipefail
 
 ASKPASS_FILE=""
 EMPTY_DRY_TARGET=""
+ERROR_CODE_EMITTED="false"
 cleanup_askpass() {
+  local rc=$?
   if [ -n "${ASKPASS_FILE}" ]; then
     rm -f "${ASKPASS_FILE}"
   fi
   if [ -n "${EMPTY_DRY_TARGET}" ]; then
     rm -rf "${EMPTY_DRY_TARGET}"
+  fi
+  if [ "${rc}" -ne 0 ] && [ "${ERROR_CODE_EMITTED}" != "true" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+    if ! grep -q '^error_code=' "${GITHUB_OUTPUT}" 2>/dev/null; then
+      printf 'error_code=DELIVER_ERROR\n' >> "${GITHUB_OUTPUT}" || true
+    fi
   fi
 }
 trap cleanup_askpass EXIT
@@ -25,9 +32,24 @@ emit_output() {
     echo "::error::Refusing to emit multi-line value for output '${key}'."
     exit 1
   fi
+  if [ "${key}" = "error_code" ]; then
+    ERROR_CODE_EMITTED="true"
+  fi
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf '%s=%s\n' "${key}" "${value}" >> "${GITHUB_OUTPUT}"
   fi
+}
+
+safe_log_val() {
+  python3 -c '
+import re, sys
+raw = sys.stdin.read()
+cleaned = raw.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", cleaned)
+if cleaned.startswith("::"):
+    cleaned = "\\" + cleaned
+sys.stdout.write(cleaned)
+'
 }
 
 fail_with() {
@@ -117,10 +139,12 @@ ASKPASS
 handle_gh_error() {
   local action_desc="$1"
   local err_msg="$2"
+  local safe_err
+  safe_err="$(printf '%s' "${err_msg}" | safe_log_val)"
   if printf '%s' "${err_msg}" | grep -qi 'not permitted to create or approve pull requests'; then
     fail_with "PR_PERMISSION_DENIED" "Branch '${PR_HEAD}' has been pushed to remote, but GitHub Actions is not allowed to create Pull Requests in this repository. Enable 'Allow GitHub Actions to create and approve pull requests' under Settings → Actions → General → Workflow permissions (or switch to push_mode: direct)."
   fi
-  fail_with "PR_ERROR" "Failed to ${action_desc} for branch '${PR_HEAD}': ${err_msg}"
+  fail_with "PR_ERROR" "Failed to ${action_desc} for branch '${PR_HEAD}': ${safe_err}"
 }
 
 open_pr() {
@@ -153,10 +177,36 @@ open_pr() {
   if [ -n "${existing_url}" ]; then
     if [ "${PR_TREE_UNCHANGED:-false}" = "true" ]; then
       pr_url="${existing_url}"
-      echo "[INFO] Existing open PR already matches remote tree: ${pr_url}"
+      if [ -n "${custom_title}" ]; then
+        local current_title=""
+        err_file="$(mktemp)"
+        if current_title="$(gh pr view "${existing_url}" --json title --jq '.title' 2>"${err_file}")"; then
+          rm -f "${err_file}"
+          if [ "${current_title}" != "${pr_title}" ]; then
+            err_file="$(mktemp)"
+            if ! gh pr edit "${existing_url}" --title="${pr_title}" >/dev/null 2>"${err_file}"; then
+              err_msg="$(cat "${err_file}")"
+              rm -f "${err_file}"
+              handle_gh_error "update existing Pull Request title" "${err_msg}"
+            fi
+            rm -f "${err_file}"
+            echo "[INFO] Updated title on unchanged PR: ${pr_url}"
+          else
+            echo "[INFO] Existing open PR already matches remote tree and title: ${pr_url}"
+          fi
+        else
+          err_msg="$(cat "${err_file}")"
+          rm -f "${err_file}"
+          local safe_view_err
+          safe_view_err="$(printf '%s' "${err_msg}" | safe_log_val)"
+          echo "::warning::Could not inspect existing PR title on ${pr_url}: ${safe_view_err}"
+        fi
+      else
+        echo "[INFO] Existing open PR already matches remote tree: ${pr_url}"
+      fi
     else
       err_file="$(mktemp)"
-      if ! gh pr edit "${existing_url}" --title "${pr_title}" --body "${pr_body}" >/dev/null 2>"${err_file}"; then
+      if ! gh pr edit "${existing_url}" --title="${pr_title}" --body="${pr_body}" >/dev/null 2>"${err_file}"; then
         err_msg="$(cat "${err_file}")"
         rm -f "${err_file}"
         handle_gh_error "update existing Pull Request" "${err_msg}"
@@ -167,7 +217,7 @@ open_pr() {
     fi
   else
     err_file="$(mktemp)"
-    if ! pr_url="$(gh pr create --base "${pr_base}" --head "${PR_HEAD}" --title "${pr_title}" --body "${pr_body}" 2>"${err_file}")"; then
+    if ! pr_url="$(gh pr create --base "${pr_base}" --head "${PR_HEAD}" --title="${pr_title}" --body="${pr_body}" 2>"${err_file}")"; then
       err_msg="$(cat "${err_file}")"
       rm -f "${err_file}"
       handle_gh_error "create Pull Request" "${err_msg}"
@@ -177,7 +227,7 @@ open_pr() {
   fi
 
   if [ -n "${pr_url:-}" ] && [ -n "${PR_LABELS:-}" ]; then
-    local lbl_tmp lbl err_lbl
+    local lbl_tmp lbl err_lbl safe_err_lbl
     lbl_tmp="$(mktemp)"
     if python3 - "${lbl_tmp}" << 'PYLBLPARSE'
 import json
@@ -186,10 +236,15 @@ import sys
 
 out_path = sys.argv[1]
 raw = os.environ.get("PR_LABELS", "").strip()
+labels = None
 if raw.startswith("["):
-    items = json.loads(raw)
-    labels = [str(x).strip() for x in items if str(x).strip()]
-else:
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            labels = [str(x).strip() for x in parsed if str(x).strip()]
+    except json.JSONDecodeError:
+        labels = None
+if labels is None:
     labels = [x.strip() for x in raw.split(",") if x.strip()]
 with open(out_path, "w", encoding="utf-8") as fh:
     for lbl in labels:
@@ -201,9 +256,10 @@ PYLBLPARSE
       while IFS= read -r lbl || [ -n "${lbl}" ]; do
         [ -z "${lbl}" ] && continue
         err_file="$(mktemp)"
-        if ! gh pr edit "${pr_url}" --add-label "${lbl}" >/dev/null 2>"${err_file}"; then
+        if ! gh pr edit "${pr_url}" --add-label="${lbl}" >/dev/null 2>"${err_file}"; then
           err_lbl="$(cat "${err_file}")"
-          echo "::warning::Failed to apply label '${lbl}' to ${pr_url}: ${err_lbl}"
+          safe_err_lbl="$(printf '%s' "${err_lbl}" | safe_log_val)"
+          echo "::warning::Failed to apply label '${lbl}' to ${pr_url}: ${safe_err_lbl}"
         fi
         rm -f "${err_file}"
       done < "${lbl_tmp}"
@@ -229,7 +285,8 @@ compute_snapshot_meta() {
   local dry_run_tmp="$4"
   local del_list_tmp="$5"
   local base_head_sha="$6"
-  python3 - "${clean_subdir}" "${target_dir}" "${stage_dir}" "${dry_run_tmp}" "${del_list_tmp}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" "${base_head_sha}" << 'PYSNAP'
+  local base_branch="$7"
+  python3 - "${clean_subdir}" "${target_dir}" "${stage_dir}" "${dry_run_tmp}" "${del_list_tmp}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" "${base_head_sha}" "${base_branch}" << 'PYSNAP'
 import hashlib
 import os
 import re
@@ -244,9 +301,30 @@ del_list_path = sys.argv[5]
 debug_listing = sys.argv[6].strip().lower() == "true"
 is_private = sys.argv[7].strip().lower() == "true"
 base_head_sha = sys.argv[8].strip()
+base_branch = sys.argv[9].strip()
+
+PERMANENT_PROTECTED = frozenset({
+    ".git", ".github", ".vscode", ".devcontainer", ".idea", ".husky",
+    ".githooks", ".gitmodules", ".gitattributes", ".gitignore", ".envrc",
+    ".direnv", ".gitconfig", ".lldbinit", ".pre-commit-config.yaml",
+    ".gitlab-ci.yml", "jenkinsfile", ".circleci", ".zed",
+})
+
+def is_protected_deletion(rel_item: str) -> bool:
+    rel_clean = rel_item.rstrip("/")
+    parts = [p.lower() for p in rel_clean.split("/") if p]
+    if any(p in PERMANENT_PROTECTED for p in parts):
+        return True
+    if parts and parts[-1].endswith(".code-workspace"):
+        return True
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".pip" and parts[idx + 1] == "pip.conf":
+            return True
+    return False
 
 def safe_log_str(value: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+    cleaned = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", cleaned)
     if cleaned.startswith("::"):
         cleaned = "\\" + cleaned
     return cleaned
@@ -274,7 +352,7 @@ with open(del_list_path, "w", encoding="utf-8") as out_fh:
         out_fh.write(item + "\n")
 
 staged = []
-for dirpath, dirnames, filenames in os.walk(stage_dir):
+for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
     dirnames.sort()
     for fname in sorted(filenames):
         full = os.path.join(dirpath, fname)
@@ -284,6 +362,7 @@ staged.sort(key=lambda pair: pair[0].encode("utf-8"))
 
 h = hashlib.sha256()
 h.update(b"base_head\0" + base_head_sha.encode("ascii") + b"\n")
+h.update(b"base_branch\0" + base_branch.encode("utf-8") + b"\n")
 h.update(b"target_subdir\0" + clean_subdir.encode("utf-8") + b"\n")
 h.update(b"staged\0")
 for rel, full in staged:
@@ -296,9 +375,15 @@ for rel, full in staged:
         h.update(f"file\0{rel}\0{mode:04o}\0".encode("utf-8"))
         h.update(stream_sha256(full).encode("ascii") + b"\n")
 
-# Bind every planned deletion entry's real on-disk type, POSIX mode, symlink target, or content hash without following symlinks.
+# Hard boundary: refuse deleting any permanently protected path (even before issuing a token).
 h.update(b"deletions\0")
 for item in del_lines:
+    if is_protected_deletion(item):
+        if debug_listing or is_private:
+            sys.stderr.write(f"[ERROR] Mirror delete refused for permanently protected path: {safe_log_str(item)}\n")
+        else:
+            sys.stderr.write("[ERROR] Mirror delete refused for a permanently protected path (<redacted>).\n")
+        sys.exit(43)
     rel_key = item[:-1] if item.endswith("/") else item
     full = os.path.join(target_dir, rel_key)
     if "\x00" in item or not rel_key or not os.path.lexists(full):
@@ -322,6 +407,18 @@ for item in del_lines:
 
 print(f"{len(del_lines)} {h.hexdigest()}")
 PYSNAP
+}
+
+handle_snapshot_rc() {
+  local rc="$1"
+  rm -f "${DRY_RUN_TMP}" "${DEL_LIST_TMP}"
+  if [ "${rc}" -eq 43 ]; then
+    fail_with "PROTECTED_PATH_BLOCKED" "mirror_delete=true refused because one or more planned deletions hit permanently protected repository paths."
+  fi
+  if [ "${rc}" -eq 42 ]; then
+    fail_with "INVALID_INPUT" "Mirror delete snapshot aborted: one or more planned deletion paths could not be resolved literally on disk (e.g., filenames with newlines or control characters)."
+  fi
+  fail_with "INVALID_INPUT" "Mirror delete snapshot calculation failed (exit ${rc})."
 }
 
 if [ "${1:-}" = "--open-pr" ]; then
@@ -357,25 +454,52 @@ if ! command -v rsync >/dev/null 2>&1; then
   fail_with "INVALID_INPUT" "rsync is required."
 fi
 
-# Independently count regular files in STAGE_DIR to prevent spoofed STAGED_COUNT bypassing empty-stage guards.
+# Independently validate STAGE_DIR entries (no symlinks/FIFOs/sockets/devices, no .git/.github)
+# and count actual regular files to prevent spoofed STAGED_COUNT bypassing empty-stage guards.
+PYCNT_RC=0
 ACTUAL_STAGED_COUNT="$(python3 - "${STAGE_DIR}" << 'PYCNT'
 import os, stat, sys
 stage_dir = os.path.abspath(sys.argv[1])
 count = 0
-for dirpath, dirnames, filenames in os.walk(stage_dir):
+for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
+    for dn in dirnames:
+        if dn.lower() in (".git", ".github"):
+            sys.stderr.write("Protected .git/.github directory found in STAGE_DIR.\n")
+            sys.exit(45)
+        full = os.path.join(dirpath, dn)
+        st = os.lstat(full)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write("Non-directory symlink/special entry found in STAGE_DIR.\n")
+            sys.exit(44)
     for fn in filenames:
+        if fn.lower() in (".git", ".github"):
+            sys.stderr.write("Protected .git/.github entry found in STAGE_DIR.\n")
+            sys.exit(45)
         full = os.path.join(dirpath, fn)
         st = os.lstat(full)
-        if stat.S_ISREG(st.st_mode):
-            count += 1
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write("Non-regular entry (symlink/FIFO/socket/device) found in STAGE_DIR.\n")
+            sys.exit(44)
+        count += 1
 print(count)
 PYCNT
-)"
-if ! printf '%s' "${STAGED_COUNT}" | grep -Eq '^[0-9]+$'; then
-  fail_with "INVALID_INPUT" "Invalid STAGED_COUNT='${STAGED_COUNT}' (expected non-negative integer)."
+)" || PYCNT_RC=$?
+if [ "${PYCNT_RC}" -eq 45 ]; then
+  fail_with "PROTECTED_PATH_BLOCKED" "STAGE_DIR contains protected .git or .github entry."
 fi
-if [ "${STAGED_COUNT}" -ne "${ACTUAL_STAGED_COUNT}" ]; then
-  fail_with "INVALID_INPUT" "STAGED_COUNT mismatch: reported=${STAGED_COUNT} != actual=${ACTUAL_STAGED_COUNT}."
+if [ "${PYCNT_RC}" -ne 0 ]; then
+  fail_with "INVALID_INPUT" "STAGE_DIR contains non-regular entries (symlink, FIFO, socket, or device)."
+fi
+if ! python3 - "${STAGED_COUNT}" "${ACTUAL_STAGED_COUNT}" << 'PYCMPCNT'
+import re, sys
+rep, act = sys.argv[1], sys.argv[2]
+if not re.fullmatch(r"[0-9]+", rep):
+    sys.exit(2)
+if int(rep) != int(act):
+    sys.exit(1)
+PYCMPCNT
+then
+  fail_with "INVALID_INPUT" "Invalid or mismatched STAGED_COUNT: reported='${STAGED_COUNT}' vs actual='${ACTUAL_STAGED_COUNT}'."
 fi
 STAGED_COUNT="${ACTUAL_STAGED_COUNT}"
 
@@ -440,6 +564,26 @@ if [ "${TARGET_REAL}" != "${REPO_REAL}" ]; then
     echo "::warning::allow_agent_config_files=true — target directory resolves into AI agent config directory: ${TARGET_REL}"
   fi
 fi
+# Reject any symlink in CLEAN_SUBDIR ancestor chain after protected/agent target checks so
+# symlink aliases can never bypass git status DIRTY_WORKTREE isolation (M-01).
+if [ "${IS_ROOT_TARGET}" != "true" ]; then
+  if ! python3 - "${REPO_REAL}" "${CLEAN_SUBDIR}" << 'PYSYMANC'
+import os, stat, sys
+repo_real = sys.argv[1]
+cur = repo_real
+for part in sys.argv[2].split("/"):
+    cur = os.path.join(cur, part)
+    if not os.path.lexists(cur):
+        break
+    if stat.S_ISLNK(os.lstat(cur).st_mode):
+        sys.stderr.write(f"target_subdir traverses symlink segment: {part}\n")
+        sys.exit(1)
+PYSYMANC
+  then
+    fail_with "PROTECTED_PATH_BLOCKED" "target_subdir cannot traverse symlink directories inside the repository."
+  fi
+fi
+
 if [ "${DRY_RUN}" = "true" ]; then
   if [ -d "${TARGET_DIR}" ]; then
     RSYNC_TARGET="${TARGET_DIR}"
@@ -482,11 +626,125 @@ else
   fi
 fi
 
+# [M-02] Block untracked .gitignore conflicts before rsync overwrites or deletes local ignored files.
+if [ -d "${TARGET_DIR}" ]; then
+  if ! python3 - "${STAGE_DIR}" "${IS_ROOT_TARGET}" "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${MIRROR_DELETE}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" << 'PYIGNCONFLICT'
+import os, re, subprocess, sys
+
+stage_dir = os.fsencode(os.path.abspath(sys.argv[1]))
+is_root = sys.argv[2] == "true"
+subdir_b = os.fsencode(sys.argv[3])
+target_dir = sys.argv[4]
+mirror_delete = sys.argv[5] == "true"
+debug_listing = sys.argv[6].strip().lower() == "true"
+is_private = sys.argv[7].strip().lower() == "true"
+
+def safe_b(bval: bytes) -> str:
+    s = bval.decode("utf-8", errors="replace")
+    s = s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", s)
+    return ("\\" + s) if s.startswith("::") else s
+
+proc = subprocess.run(
+    ["git", "-c", "core.autocrlf=false", "-c", "core.quotepath=false",
+     "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", target_dir],
+    capture_output=True,
+)
+if proc.returncode != 0:
+    sys.stderr.write("git ls-files ignored check failed.\n")
+    sys.exit(2)
+
+ignored_items = []
+for raw in proc.stdout.split(b"\0"):
+    if not raw:
+        continue
+    norm = raw
+    while norm.startswith(b"./"):
+        norm = norm[2:]
+    if norm:
+        ignored_items.append(norm)
+
+if not ignored_items:
+    sys.exit(0)
+
+if mirror_delete:
+    filtered = [p for p in ignored_items if p not in (b".git", b".github") and not p.startswith((b".git/", b".github/"))]
+    if filtered:
+        sys.stderr.write(f"Found {len(filtered)} untracked .gitignore file(s) inside target directory that mirror_delete would touch.\n")
+        if debug_listing or is_private:
+            for item in filtered[:20]:
+                sys.stderr.write(f"  - ignored: {safe_b(item)}\n")
+        sys.exit(1)
+    sys.exit(0)
+
+ignored_set = set(ignored_items)
+ignored_dirs = set()
+for item in ignored_items:
+    parts = item.split(b"/")
+    for idx in range(1, len(parts)):
+        ignored_dirs.add(b"/".join(parts[:idx]))
+
+conflicts = []
+for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
+    for fn in filenames:
+        full = os.path.join(dirpath, fn)
+        rel = os.path.relpath(full, stage_dir).replace(os.sep.encode("ascii"), b"/")
+        mapped = rel if is_root else (subdir_b + b"/" + rel)
+        hit = mapped in ignored_set or mapped in ignored_dirs
+        if not hit:
+            mparts = mapped.split(b"/")
+            for idx in range(1, len(mparts)):
+                if b"/".join(mparts[:idx]) in ignored_set:
+                    hit = True
+                    break
+        if hit:
+            conflicts.append(mapped)
+
+if conflicts:
+    sys.stderr.write(f"Found {len(conflicts)} staged path(s) colliding with existing untracked .gitignore file(s).\n")
+    if debug_listing or is_private:
+        for c in conflicts[:20]:
+            sys.stderr.write(f"  - conflict: {safe_b(c)}\n")
+    sys.exit(1)
+PYIGNCONFLICT
+  then
+    fail_with "DIRTY_WORKTREE" "Existing untracked .gitignore file(s) in '${TARGET_DIR}' would be overwritten or deleted by sync. Move or remove them before syncing."
+  fi
+fi
+
 PUSH_START="$(date +%s)"
 DELETE_COUNT=0
 IGNORED_COUNT=0
 CONFIRM_TOKEN=""
 BASE_HEAD_SHA="$(git rev-parse HEAD)"
+
+# Defense-in-depth rsync protect filters applied only on EXECUTE (never on PREVIEW so hard boundary catches deletions).
+RSYNC_PROTECT_ARGS=(
+  "--filter=P /.git"
+  "--filter=P /.github"
+  "--filter=P **/.git"
+  "--filter=P **/.github"
+  "--filter=P **/.vscode"
+  "--filter=P **/.devcontainer"
+  "--filter=P **/.idea"
+  "--filter=P **/.husky"
+  "--filter=P **/.githooks"
+  "--filter=P **/.gitmodules"
+  "--filter=P **/.gitattributes"
+  "--filter=P **/.gitignore"
+  "--filter=P **/.envrc"
+  "--filter=P **/.direnv"
+  "--filter=P **/.gitconfig"
+  "--filter=P **/.lldbinit"
+  "--filter=P **/.pre-commit-config.yaml"
+  "--filter=P **/.gitlab-ci.yml"
+  "--filter=P **/Jenkinsfile"
+  "--filter=P **/jenkinsfile"
+  "--filter=P **/.circleci"
+  "--filter=P **/.zed"
+  "--filter=P **/*.code-workspace"
+  "--filter=P **/.pip/pip.conf"
+)
 
 if [ "${DRY_RUN}" = "true" ]; then
   if [ "${MIRROR_DELETE}" = "true" ]; then
@@ -502,13 +760,9 @@ if [ "${DRY_RUN}" = "true" ]; then
   if [ "${MIRROR_DELETE}" = "true" ]; then
     LC_ALL=C.UTF-8 rsync -an --checksum --delete --itemize-changes --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
     PYSNAP_RC=0
-    SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${RSYNC_TARGET}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}")" || PYSNAP_RC=$?
+    SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${RSYNC_TARGET}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}" "${BASE_BRANCH}")" || PYSNAP_RC=$?
     if [ "${PYSNAP_RC}" -ne 0 ]; then
-      rm -f "${DRY_RUN_TMP}" "${DEL_LIST_TMP}"
-      if [ "${PYSNAP_RC}" -eq 42 ]; then
-        fail_with "INVALID_INPUT" "Mirror delete snapshot aborted: one or more planned deletion paths could not be resolved literally on disk (e.g., filenames with newlines or control characters)."
-      fi
-      fail_with "INVALID_INPUT" "Mirror delete snapshot calculation failed (exit ${PYSNAP_RC})."
+      handle_snapshot_rc "${PYSNAP_RC}"
     fi
     DELETE_COUNT="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $1}')"
     DELETE_HASH64="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $2}')"
@@ -607,15 +861,11 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
   LC_ALL=C.UTF-8 rsync -an --checksum --delete --itemize-changes --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${TARGET_DIR}/" > "${DRY_RUN_TMP}"
   DEL_LIST_TMP="$(mktemp)"
   PYSNAP_RC=0
-  SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}")" || PYSNAP_RC=$?
-  rm -f "${DRY_RUN_TMP}"
+  SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}" "${BASE_BRANCH}")" || PYSNAP_RC=$?
   if [ "${PYSNAP_RC}" -ne 0 ]; then
-    rm -f "${DEL_LIST_TMP}"
-    if [ "${PYSNAP_RC}" -eq 42 ]; then
-      fail_with "INVALID_INPUT" "Mirror delete snapshot aborted: one or more planned deletion paths could not be resolved literally on disk (e.g., filenames with newlines or control characters)."
-    fi
-    fail_with "INVALID_INPUT" "Mirror delete snapshot calculation failed (exit ${PYSNAP_RC})."
+    handle_snapshot_rc "${PYSNAP_RC}"
   fi
+  rm -f "${DRY_RUN_TMP}"
   DELETE_COUNT="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $1}')"
   DELETE_HASH64="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $2}')"
   CONFIRM_TOKEN="DELETE:${DELETE_COUNT}:${DELETE_HASH64}"
@@ -692,7 +942,7 @@ PYDEL
   if [ "${DELETE_COUNT}" != "${EXPECTED_DELETE_COUNT}" ] || [ "${DELETE_HASH64}" != "${EXPECTED_DELETE_HASH}" ]; then
     fail_with "SNAPSHOT_MISMATCH" "Snapshot mismatch: live=${CONFIRM_TOKEN} != expected=DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}. Aborting with zero deletions."
   fi
-  LC_ALL=C.UTF-8 rsync -a --checksum --delete --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
+  LC_ALL=C.UTF-8 rsync -a --checksum --delete "${RSYNC_PROTECT_ARGS[@]}" --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
 else
   emit_output "planned_deletions" "0"
   emit_output "delete_snapshot_token" ""
@@ -700,7 +950,7 @@ else
 fi
 
 # Detect staged files silently dropped by .gitignore (excludes already-tracked files)
-# and build a NUL-separated literal pathspec list for precise staging.
+# and build a NUL-separated literal pathspec list for precise staging (bytes-safe).
 STAGE_LIST_TMP="$(mktemp)"
 IGNORED_COUNT="$(python3 - "${STAGE_DIR}" "${IS_ROOT_TARGET}" "${CLEAN_SUBDIR}" "${DEBUG_LISTING}" "${STAGE_LIST_TMP}" << 'PYIGNORE'
 import os
@@ -708,25 +958,27 @@ import re
 import subprocess
 import sys
 
-stage_dir = os.path.abspath(sys.argv[1])
+stage_dir = os.fsencode(os.path.abspath(sys.argv[1]))
 is_root = sys.argv[2] == "true"
-subdir = sys.argv[3]
+subdir_b = os.fsencode(sys.argv[3])
 debug_listing = sys.argv[4].strip().lower() == "true"
 stage_list_out = sys.argv[5]
 
-def safe_log_str(value: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+def safe_log_bytes(value: bytes) -> str:
+    text = value.decode("utf-8", errors="replace")
+    cleaned = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", cleaned)
     if cleaned.startswith("::"):
         cleaned = "\\" + cleaned
     return cleaned
 
 repo_paths = []
-for dirpath, dirnames, filenames in os.walk(stage_dir):
+for dirpath, dirnames, filenames in os.walk(stage_dir, followlinks=False):
     dirnames.sort()
     for fname in sorted(filenames):
         full = os.path.join(dirpath, fname)
-        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
-        mapped = rel if is_root else f"{subdir}/{rel}"
+        rel = os.path.relpath(full, stage_dir).replace(os.sep.encode("ascii"), b"/")
+        mapped = rel if is_root else (subdir_b + b"/" + rel)
         repo_paths.append(mapped)
 
 if not repo_paths:
@@ -734,7 +986,7 @@ if not repo_paths:
     print("0")
     sys.exit(0)
 
-payload = ("\0".join(repo_paths) + "\0").encode("utf-8")
+payload = b"\0".join(repo_paths) + b"\0"
 proc = subprocess.run(
     ["git", "check-ignore", "-z", "--stdin"],
     input=payload,
@@ -744,11 +996,7 @@ if proc.returncode not in (0, 1):
     sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
     sys.exit(proc.returncode)
 
-ignored = [
-    item.decode("utf-8", errors="replace")
-    for item in proc.stdout.split(b"\0")
-    if item
-]
+ignored = [item for item in proc.stdout.split(b"\0") if item]
 ignored_set = set(ignored)
 if ignored:
     sys.stderr.write(
@@ -756,14 +1004,14 @@ if ignored:
     )
     if debug_listing:
         for p in ignored[:200]:
-            sys.stderr.write(f"  - ignored: {safe_log_str(p)}\n")
+            sys.stderr.write(f"  - ignored: {safe_log_bytes(p)}\n")
         if len(ignored) > 200:
             sys.stderr.write(f"  ... ({len(ignored) - 200} more)\n")
 
 to_stage = [p for p in repo_paths if p not in ignored_set]
 with open(stage_list_out, "wb") as out_fh:
     for p in to_stage:
-        out_fh.write(p.encode("utf-8") + b"\0")
+        out_fh.write(p + b"\0")
 print(len(ignored))
 PYIGNORE
 )"
@@ -838,7 +1086,7 @@ PYMSG
         PUSH_OK=true
         break
       fi
-      PUSH_ERR_MSG="$(cat "${PUSH_ERR_FILE}")"
+      PUSH_ERR_MSG="$(safe_log_val < "${PUSH_ERR_FILE}")"
       rm -f "${PUSH_ERR_FILE}"
 
       if printf '%s' "${PUSH_ERR_MSG}" | grep -Eqi 'protected branch|GH006|GH009|GH013|rule violations|push protection|permission|403|Authentication failed|denied to'; then
@@ -868,7 +1116,15 @@ PYMSG
   else
     # Deterministic PR branch reuse prevents cron PR storms.
     NEW_TREE="$(git rev-parse 'HEAD^{tree}')"
-    REMOTE_PR_SHA="$(git_with_auth ls-remote --heads origin "refs/heads/${DELIVERED_BRANCH}" | awk 'NR==1{print $1}' || true)"
+    LSR_ERR_FILE="$(mktemp)"
+    LSR_OUT=""
+    if ! LSR_OUT="$(git_with_auth ls-remote --heads origin "refs/heads/${DELIVERED_BRANCH}" 2>"${LSR_ERR_FILE}")"; then
+      LSR_ERR_MSG="$(safe_log_val < "${LSR_ERR_FILE}")"
+      rm -f "${LSR_ERR_FILE}"
+      fail_with "PUSH_PERMANENT_ERROR" "Failed to query remote PR branch '${DELIVERED_BRANCH}': ${LSR_ERR_MSG}"
+    fi
+    rm -f "${LSR_ERR_FILE}"
+    REMOTE_PR_SHA="$(printf '%s' "${LSR_OUT}" | awk 'NR==1{print $1}')"
 
     if [ -n "${REMOTE_PR_SHA}" ]; then
       git_with_auth fetch origin --depth=1 "+refs/heads/${DELIVERED_BRANCH}:refs/remotes/origin/${DELIVERED_BRANCH}"
@@ -887,7 +1143,7 @@ PYMSG
       else
         PUSH_ERR_FILE="$(mktemp)"
         if ! git_with_auth push -q --force-with-lease="refs/heads/${DELIVERED_BRANCH}:${REMOTE_PR_SHA}" origin "HEAD:refs/heads/${DELIVERED_BRANCH}" 2>"${PUSH_ERR_FILE}"; then
-          PUSH_ERR_MSG="$(cat "${PUSH_ERR_FILE}")"
+          PUSH_ERR_MSG="$(safe_log_val < "${PUSH_ERR_FILE}")"
           rm -f "${PUSH_ERR_FILE}"
           fail_with "PUSH_PERMANENT_ERROR" "Failed to update PR branch '${DELIVERED_BRANCH}' with --force-with-lease: ${PUSH_ERR_MSG}"
         fi
@@ -906,7 +1162,7 @@ PYMSG
     else
       PUSH_ERR_FILE="$(mktemp)"
       if ! git_with_auth push -q origin "HEAD:refs/heads/${DELIVERED_BRANCH}" 2>"${PUSH_ERR_FILE}"; then
-        PUSH_ERR_MSG="$(cat "${PUSH_ERR_FILE}")"
+        PUSH_ERR_MSG="$(safe_log_val < "${PUSH_ERR_FILE}")"
         rm -f "${PUSH_ERR_FILE}"
         fail_with "PUSH_PERMANENT_ERROR" "Failed to push new PR branch '${DELIVERED_BRANCH}': ${PUSH_ERR_MSG}"
       fi

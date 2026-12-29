@@ -86,6 +86,10 @@ inputs:
     description: "Allow AI agent rules and MCP config files (e.g. CLAUDE.md, AGENTS.md, .mcp.json, .cursor/) with a warning (default false)."
     required: false
     default: "false"
+  allow_build_config_files:
+    description: "Allow build/packaging script files (Makefile, setup.py, pyproject.toml, build.rs, .cargo/config.toml, .yarnrc.yml) with a warning (default false)."
+    required: false
+    default: "false"
   mirror_delete:
     description: "High-risk: two-phase snapshot mirror delete (default false; disallowed on repo root or with max_age)."
     required: false
@@ -168,6 +172,7 @@ runs:
         RAW_PUSH_MODE: ${{ inputs.push_mode }}
         RAW_SKIP_NESTED_ZIPS: ${{ inputs.skip_nested_zips }}
         RAW_ALLOW_AGENT_CONFIG_FILES: ${{ inputs.allow_agent_config_files }}
+        RAW_ALLOW_BUILD_CONFIG_FILES: ${{ inputs.allow_build_config_files }}
         RAW_EXEMPT_GH_SHA256: ${{ inputs.exempt_github_token_sha256 }}
       run: |
         set -euo pipefail
@@ -200,10 +205,12 @@ runs:
       id: guardrails
       shell: bash
       env:
+        RAW_DIR: ${{ steps.pull.outputs.raw_dir }}
         UNZIP_ARCHIVES: ${{ steps.validate.outputs.unzip_archives }}
         DEBUG_LISTING: ${{ steps.validate.outputs.debug_listing }}
         SKIP_NESTED_ZIPS: ${{ steps.validate.outputs.skip_nested_zips }}
         ALLOW_AGENT_CONFIG_FILES: ${{ steps.validate.outputs.allow_agent_config_files }}
+        ALLOW_BUILD_CONFIG_FILES: ${{ steps.validate.outputs.allow_build_config_files }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
         EXEMPT_GH_SHA256: ${{ steps.validate.outputs.exempt_gh_sha256 }}
         IS_PRIVATE_REPO: ${{ github.event.repository.private || false }}
@@ -217,6 +224,7 @@ runs:
       id: deliver
       shell: bash
       env:
+        STAGE_DIR: ${{ steps.guardrails.outputs.stage_dir }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         IS_ROOT_TARGET: ${{ steps.validate.outputs.is_root_target }}
         CLEAN_SUBDIR: ${{ steps.validate.outputs.clean_subdir }}
@@ -269,3 +277,4 @@ runs:
       run: |
         rm -f "${RUNNER_TEMP}/gdrive-sa.json" "${RUNNER_TEMP}/rclone.conf" "${RUNNER_TEMP}/rclone-filter.txt" "${RUNNER_TEMP}/gdrive_lsf.txt"
         rm -rf "${RUNNER_TEMP}/rclone-dl" "${RUNNER_TEMP}/rclone-bin" "${RUNNER_TEMP}/gdrive_raw" "${RUNNER_TEMP}/gdrive_stage"
+        rm -rf "${RUNNER_TEMP}"/gdrive-pull.* "${RUNNER_TEMP}"/gdrive-raw.* "${RUNNER_TEMP}"/gdrive-stage.*

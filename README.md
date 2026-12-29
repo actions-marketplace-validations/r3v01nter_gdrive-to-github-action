@@ -18,40 +18,53 @@ flowchart LR
 
 ## Quick Start (Composite Action)
 
-Add this step to any workflow after checking out your repository:
+Add this step to any workflow on Linux (`amd64` / `arm64`) after checking out your repository:
 
 ```yaml
-- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  with:
-    fetch-depth: 10
-    persist-credentials: false
+permissions:
+  contents: write
+  pull-requests: write # required only when push_mode: pr
 
-- uses: r3v01nter/gdrive-to-github-action@v1.2.1 # pin a full 40-char commit SHA in high-security production
-  with:
-    gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
-    gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
-    target_subdir: "inbox/gdrive"
-    export_google_docs: true
-    push_mode: pr
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    with:
+      fetch-depth: 10
+      persist-credentials: false
+
+  - uses: r3v01nter/gdrive-to-github-action@v1.2.1 # pin a full 40-char commit SHA in high-security production
+    with:
+      gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+      gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+      target_subdir: "inbox/gdrive"
+      export_google_docs: true
+      push_mode: pr
 ```
 
-For keyless **GCP Workload Identity Federation (WIF / OIDC)** without JSON keys (requires `id-token: write` on the caller job):
+For keyless **GCP Workload Identity Federation (WIF / OIDC)** without JSON keys (add `id-token: write` to the caller job `permissions:`):
 
 ```yaml
-- id: auth
-  uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
-  with:
-    workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-    service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-    token_format: "access_token"
-    access_token_scopes: "https://www.googleapis.com/auth/drive.readonly"
-    create_credentials_file: false
-- uses: r3v01nter/gdrive-to-github-action@v1.2.1
-  with:
-    gdrive_access_token: ${{ steps.auth.outputs.access_token }}
-    gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
-    push_mode: pr
+permissions:
+  contents: write
+  pull-requests: write # required only when push_mode: pr
+  id-token: write
+
+steps:
+  - id: auth
+    uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+    with:
+      workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+      service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      token_format: "access_token"
+      access_token_scopes: "https://www.googleapis.com/auth/drive.readonly"
+      create_credentials_file: false
+  - uses: r3v01nter/gdrive-to-github-action@v1.2.1
+    with:
+      gdrive_access_token: ${{ steps.auth.outputs.access_token }}
+      gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+      push_mode: pr
 ```
+
+> **CI trigger note:** commits and PRs created with the built-in `GITHUB_TOKEN` do **not** trigger downstream GitHub Actions workflows (auto-opened PRs will not run PR checks automatically). Pass a fine-grained PAT or GitHub App token via `github_token` (or secret `GH_TOKEN` on `sync-reusable.yml`) if you require automatic checks on synced PRs.
 
 Examples: [caller-action.yml](./examples/caller-action.yml) | [caller-action-wif.yml](./examples/caller-action-wif.yml) | [caller-multi-folder.yml](./examples/caller-multi-folder.yml) | [caller-reusable.yml](./examples/caller-reusable.yml) (backed by [.github/workflows/sync-reusable.yml](./.github/workflows/sync-reusable.yml)).
 
@@ -86,7 +99,8 @@ Examples: [caller-action.yml](./examples/caller-action.yml) | [caller-action-wif
 | `commit_message` | `""` | Custom commit message (whitespace-only falls back to timestamped `chore(sync)`). |
 | `debug_listing` | `"false"` | Print sanitized filenames in logs and public preview/duplicate/ignored diagnostics. |
 | `skip_nested_zips` | `"false"` | Warn and skip nested `.zip` archives instead of failing. |
-| `allow_agent_config_files` | `"false"` | Opt-in to allow AI rules / MCP config files (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.cursor/`, etc.) with a warning. |
+| `allow_agent_config_files` | `"false"` | Opt-in to allow AI rules / MCP config files (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.cursor/`, `.trae/`, etc.) with a warning. |
+| `allow_build_config_files` | `"false"` | Opt-in to allow build/packaging scripts (`Makefile`, `setup.py`, `pyproject.toml`, `build.rs`, `.cargo/config.toml`, `.yarnrc.yml`) with a warning. |
 | `mirror_delete` | `"false"` | High-risk two-phase snapshot deletion (`rsync --delete`). |
 | `confirm_mirror_delete` | `""` | Run with empty/`PREVIEW` first, then `DELETE:<count>:<sha256_64>`. |
 | `max_age` | `""` | Optional `rclone --max-age` filter (e.g. `24h`, `7d`); incompatible with `mirror_delete`. |
@@ -108,7 +122,7 @@ Examples: [caller-action.yml](./examples/caller-action.yml) | [caller-action-wif
 | `ignored_count` | Number of staged files skipped by `.gitignore` during `git add`. |
 | `planned_deletions` | Planned deletion count when `mirror_delete: true`. |
 | `delete_snapshot_token` | `DELETE:<count>:<sha256_64>` full-state token when `mirror_delete: true`. |
-| `error_code` | Machine-readable failure enum (e.g. `SECRET_DETECTED`, `CORRUPT_ZIP`, `AGENT_CONFIG_BLOCKED`, `DUPLICATE_DRIVE_PATH`); empty string on success. Use `if: always()` / `if: failure()` in downstream jobs to read on failure. |
+| `error_code` | Machine-readable failure enum (empty string on success); see [docs/ERROR_CODES.md](./docs/ERROR_CODES.md). Use `if: always()` / `if: failure()` in downstream jobs to read on failure. |
 
 ## Two-Phase Mirror Delete
 
@@ -121,16 +135,15 @@ Examples: [caller-action.yml](./examples/caller-action.yml) | [caller-action-wif
 
 - **Pinned multi-arch toolchain**: `rclone v1.76.1` (`linux-amd64` and `linux-arm64`) verified by SHA-256 inside `RUNNER_TEMP` with `--fast-list`; external Actions pinned by full commit SHA; `drive.readonly` scope.
 - **Duplicate & size gates**: rejects duplicate Drive relative paths before download; enforces 5,000 files / 1 GiB ceilings before and after download (warnings at 3,000 / 600 MiB) plus a 5,000-file `MAX_STAGED_FILES` ceiling during extraction to stop file-count zip bombs.
-- **Hardened ZIP extraction & Windows safety**: CP437→GBK Chinese filenames, traversal / drive-letter / symlink / NUL-byte blocks, corrupt/encrypted ZIP fail-closed errors, optional `skip_nested_zips`, collision rejection (loose-vs-ZIP, ZIP-vs-ZIP, duplicates, file-vs-dir), 64 KiB streaming limits (95 MiB per file / 500 MiB total), Windows invalid chars / trailing space or dot / reserved device name checks, and directory-level case-collision detection.
-- **Backdoor & IDE RCE defense**: permanently blocks `.git`, `.github`, `.vscode`, `.devcontainer`, `.idea`, `.husky`, `.githooks`, `.gitmodules`, `.gitattributes`, `.gitignore`, `.envrc`, and `.direnv` at any depth. Blocks AI rules and MCP configs (`.mcp.json`, `mcp.json`, `opencode.json`, `opencode.jsonc`, `.cursor/`, `.claude/`, `.gemini/`, `.windsurf/`, `.cline/`, `.roo/`, `.codex/`, `.continue/`, `.junie/`, `.kiro/`, `.amazonq/`, `.opencode/`, `.agent/`, `.agents/`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.roorules`, `.aider.conf.yml`) in both staged files and `target_subdir` (including resolved symlinks) unless `allow_agent_config_files: true`.
-- **Secret scanning & log hygiene**: credential filename regexes (including `rclone.conf`, `.git-credentials`, `_netrc`, `*.tfstate`, `*.tfvars`, `*.p8`, `*.ppk`, `*.ovpn`), UTF-32/UTF-16/UTF-8 detection, structural + binary-evidence checks for PE/ID3v2/gzip/JPEG/ASCII magics, single-NUL polyglot defense, 1 MiB overlapping scan across 20 secret classes, `.git`-pruned case-collision checks, workflow-command/tilde-fence sanitization, public-repo filename redaction, and zero secret echo.
+- **Hardened archive inspection & Windows safety**: pre-flight EOCD/ZIP64 entry-count checks (`MAX_ZIP_ENTRIES=10000`) plus `MAX_STAGED_FILES=5000`; CP437→GBK Chinese names; traversal/symlink/disguised-archive (`DISGUISED_ARCHIVE`)/`7z` & `RAR` (`UNSUPPORTED_ARCHIVE`) blocks; corrupt/encrypted ZIP fail-closed errors; read-only bounded scanning of Office containers (`.docx`/`.xlsx`/`.pptx`/`.odt`/`.ods`/`.odp`/`.epub`), `gzip`, and `tar`; 64 KiB streaming limits (95 MiB/file, 500 MiB total); Windows reserved/bidi/control char checks; and Unicode `NFC + casefold()` collision detection.
+- **Tiered path protection & IDE RCE defense**: permanently blocks `.git`, `.github`, `.vscode`, `.devcontainer`, `.idea`, `.husky`, `.githooks`, `.direnv`, `.circleci`, `.zed`, `.gitconfig`, `.lldbinit`, `.pre-commit-config.yaml`, `.gitlab-ci.yml`, `jenkinsfile`, `.gitmodules`, `.gitattributes`, `.gitignore`, `.envrc`, `.pip/pip.conf`, and `*.code-workspace` (including `mirror_delete` hard blocks and symlink ancestors). AI agent rules/MCP configs (incl. `.trae/`, `.muserules`, `.goosehints`) and build scripts (`Makefile`, `setup.py`, `pyproject.toml`, `build.rs`, `.cargo/config.toml`, `.yarnrc.yml`) are blocked by default unless opted in via `allow_agent_config_files` / `allow_build_config_files`.
+- **Secret scanning & log hygiene**: path-level credential rules (incl. `.aws/credentials`, `.docker/config.json`, `.kube/config`, `application_default_credentials.json`, `.ssh/config`, `rclone.conf`), high-entropy generic secret assignments, UTF-32/UTF-16/UTF-8 + binary/NUL-padded printable-run extraction (with zero-width & `\uXXXX` normalization), overlapping 1 MiB scan with `SCAN_TIMEOUT` deadline (120s), sanitized logs, public-repo redaction, and zero secret echo.
 - **Secret isolation & cleanup**: Drive credentials (`gdrive_sa_json` or masked `gdrive_access_token`) are scoped only to `validate`/`pull` (`0600` temp files in `RUNNER_TEMP`, deleted on exit and in `always()`, zero workspace key residue); `github_token` is scoped only to `deliver` (via ephemeral `GIT_ASKPASS`, never written to `.git/config`) and `open_pr`. Direct Composite Action `direct` runs need only `contents: write`. In `sync-reusable.yml`, `sync_direct` runtime tokens hold only `contents: write` while `pull-requests: write` is isolated to `sync_pr` and no `id-token` permission is added (due to GitHub Actions `workflow_call` static validation, callers must still declare the union of permissions requested by the reusable workflow).
 
 > **Security Boundaries & Limitations:**
-> - A passing scan does **not** guarantee files are secret-free: regexes cannot catch unknown/custom credential formats or PII (IDs, invoices, private photos).
-> - Binary office/media files (`.docx`, `.xlsx`, `.pptx`, `.pdf`) and unextracted `.zip` archives (`unzip_archives: false`) are **not** inspected internally.
-> - Encrypted or password-protected archives fail closed (`ENCRYPTED_ZIP`) and are never cracked or scanned.
-> - For critical repositories or untrusted upstream sources, use `push_mode: pr` and review diffs before merging.
+> - A passing scan does **not** guarantee files are secret-free: regexes/entropy rules cannot catch all custom credential formats or PII (IDs, invoices, private photos).
+> - Office containers (`.docx`/`.xlsx`/`.pptx`/`.odt`/`.ods`/`.odp`/`.epub`), `gzip`, and `tar` are inspected read-only under bounded budgets; unextracted `.zip` archives (`unzip_archives: false`) are **not** inspected internally. Encrypted archives fail closed (`ENCRYPTED_ZIP`), and `7z`/`RAR` fail closed (`UNSUPPORTED_ARCHIVE`).
+> - Live GCP WIF / Shared Drive E2E has not yet been verified online. Supported runners: **Linux `amd64`/`arm64`**. For critical repos or untrusted sources, use `push_mode: pr` and review diffs before merging.
 
 ## Upstream Compatibility
 
@@ -155,4 +168,4 @@ bash tests/test_pull.sh
 bash tests/test_deliver.sh
 ```
 
-See [CHANGELOG.md](./CHANGELOG.md) for release notes and [SECURITY.md](./SECURITY.md) for vulnerability reporting and credential rotation. Maintainers can trigger [.github/workflows/live-e2e.yml](./.github/workflows/live-e2e.yml) manually for isolated Drive + GitHub sandbox E2E verification. Licensed under [MIT](./LICENSE).
+See [docs/ERROR_CODES.md](./docs/ERROR_CODES.md) for error codes, [CHANGELOG.md](./CHANGELOG.md) for release notes, and [SECURITY.md](./SECURITY.md) for vulnerability reporting and credential rotation. Maintainers can trigger [.github/workflows/live-e2e.yml](./.github/workflows/live-e2e.yml) manually for isolated Drive + GitHub sandbox E2E verification. Licensed under [MIT](./LICENSE).

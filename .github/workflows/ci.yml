@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Ensure CI dependencies (shellcheck, rsync, PyYAML)
         shell: bash
@@ -72,7 +74,14 @@ jobs:
 
           # 2. Secret hygiene scan across tracked repo files
           secret_re = re.compile(
-              r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[0-9A-Za-z_-]{20,}|pypi-AgEI[A-Za-z0-9_-]{40,})"
+              r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|"
+              r"sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|"
+              r"(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[0-9A-Za-z_-]{20,}|"
+              r"pypi-AgEI[A-Za-z0-9_-]{40,}|xox[baprs]-[0-9A-Za-z-]{10,}|glpat-[A-Za-z0-9_-]{20,}|"
+              r"hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}|"
+              r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----|"
+              r"(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|mssql|sqlserver|amqp(?:s)?|oracle)://[^/\s:@<]+:[^@\s<]+@|"
+              r"\b[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}\b)"
           )
           for f in sorted(root.rglob("*")):
               if not f.is_file() or ".git" in f.parts:
@@ -158,15 +167,27 @@ jobs:
               if isinstance(jperms, dict) and "id-token" in jperms:
                   errors.append(f"[PERM_SCOPE] sync-reusable.yml job '{jname}' must not declare id-token permission")
 
-          # 3b-ii. Enforce non-secret inputs parity between action.yml and sync-reusable.yml
+          # 3b-ii. Enforce non-secret inputs parity AND full forwarding into sync_direct.with and sync_pr.with
           secret_backed_inputs = {"gdrive_sa_json", "gdrive_access_token", "gdrive_folder_id", "github_token"}
-          action_inputs = set((action_data.get("inputs") or {}).keys()) - secret_backed_inputs
+          all_action_inputs = set((action_data.get("inputs") or {}).keys())
+          action_inputs = all_action_inputs - secret_backed_inputs
           wc_inputs = set(((on_block.get("workflow_call") or {}).get("inputs") or {}).keys())
           if not action_inputs or action_inputs != wc_inputs:
               errors.append(
                   f"[INPUTS_DRIFT] action_only={sorted(action_inputs - wc_inputs)} "
                   f"reusable_only={sorted(wc_inputs - action_inputs)}"
               )
+          for jname in ("sync_direct", "sync_pr"):
+              jsteps = (reusable_jobs.get(jname) or {}).get("steps") or []
+              sync_step = next((st for st in jsteps if st.get("id") == "sync_action"), None)
+              if not sync_step:
+                  errors.append(f"[INPUTS_FORWARD] missing sync_action step in {jname}")
+                  continue
+              with_keys = set((sync_step.get("with") or {}).keys())
+              missing = sorted(all_action_inputs - with_keys)
+              extra = sorted(with_keys - all_action_inputs)
+              if missing or extra:
+                  errors.append(f"[INPUTS_FORWARD] {jname} missing={missing} extra={extra}")
 
           # 3c. Reject stale mixed-case repository slug
           stale_slug = "Gdrive" + "-to-" + "Github-Action"

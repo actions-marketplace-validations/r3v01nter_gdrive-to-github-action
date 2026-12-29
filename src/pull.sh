@@ -36,6 +36,19 @@ mask_secret() {
   printf '::add-mask::%s\n' "${escaped}"
 }
 
+safe_log_val() {
+  local val="$1"
+  printf '%s' "${val}" | python3 -c '
+import re, sys
+s = sys.stdin.read()
+s = s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+s = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", s)
+if s.startswith("::"):
+    s = "\\" + s
+sys.stdout.write(s)
+'
+}
+
 if [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
   mask_secret "${GDRIVE_ACCESS_TOKEN}"
 fi
@@ -86,16 +99,26 @@ chmod 700 "${PULL_TMP_DIR}"
 SA_FILE="${PULL_TMP_DIR}/gdrive-sa.json"
 RCLONE_CONF="${PULL_TMP_DIR}/rclone.conf"
 FILTER_FILE="${PULL_TMP_DIR}/rclone-filter.txt"
-RCLONE_DL="${RUNNER_TEMP}/rclone-dl"
-RCLONE_BIN_DIR="${RUNNER_TEMP}/rclone-bin"
+RCLONE_DL="${PULL_TMP_DIR}/rclone-dl"
+RCLONE_BIN_DIR="${PULL_TMP_DIR}/rclone-bin"
 RCLONE_BIN="${RCLONE_BIN_DIR}/rclone"
-RAW_DIR="${RUNNER_TEMP}/gdrive_raw"
+RAW_DIR="$(mktemp -d "${RUNNER_TEMP}/gdrive-raw.XXXXXX")"
+chmod 700 "${RAW_DIR}"
 LSF_FILE="${PULL_TMP_DIR}/gdrive_lsf.txt"
+RCLONE_ERR="${PULL_TMP_DIR}/rclone.err"
 
 cleanup() {
-  rm -rf "${PULL_TMP_DIR}" "${RCLONE_DL}"
+  local rc=$?
+  rm -rf "${PULL_TMP_DIR}"
+  if [ "${rc}" -ne 0 ]; then
+    rm -rf "${RAW_DIR}"
+  fi
 }
 trap cleanup EXIT
+
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'raw_dir=%s\n' "${RAW_DIR}" >> "${GITHUB_OUTPUT}"
+fi
 
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
@@ -161,6 +184,7 @@ try:
             if line:
                 print(line)
 except Exception:
+    sys.stderr.write("::warning::Could not parse GDRIVE_SA_JSON while masking private_key lines.\n")
     sys.exit(0)
 PYMASKPK
   )
@@ -215,6 +239,10 @@ RCLONE_ARGS=(
   --fast-list
   --transfers 4
   --checkers 8
+  --contimeout 15s
+  --timeout 60s
+  --retries 3
+  --tpslimit 10
 )
 
 HAS_FILTERS="$(python3 - "${FILTER_FILE}" << 'PYFLT'
@@ -224,20 +252,89 @@ import sys
 
 filter_path = sys.argv[1]
 
+def validate_pattern(pat: str) -> None:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pat):
+        sys.exit(3)
+    if pat.startswith(("#", ";", "+ ", "- ", "! ")):
+        sys.exit(4)
+    depth = 0
+    in_bracket = False
+    escaped = False
+    brace_len = []
+    for ch in pat:
+        if escaped:
+            escaped = False
+            if brace_len:
+                brace_len[-1] += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            if brace_len:
+                brace_len[-1] += 1
+            continue
+        if in_bracket:
+            if ch == "]":
+                in_bracket = False
+            if brace_len:
+                brace_len[-1] += 1
+            continue
+        if ch == "[":
+            in_bracket = True
+            if brace_len:
+                brace_len[-1] += 1
+        elif ch == "{":
+            depth += 1
+            if depth > 3:
+                sys.exit(5)
+            brace_len.append(0)
+        elif ch == "}":
+            if depth == 0:
+                sys.exit(5)
+            if brace_len.pop() == 0:
+                sys.exit(5)
+            depth -= 1
+            if brace_len:
+                brace_len[-1] += 1
+        else:
+            if brace_len:
+                brace_len[-1] += 1
+    if depth != 0 or in_bracket:
+        sys.exit(5)
+
 def load_list(env_name: str) -> list[str]:
     raw = os.environ.get(env_name, "").strip()
     if not raw:
         return []
     if raw.startswith("["):
-        data = json.loads(raw)
-        if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
-            sys.exit(2)
-        return [x.strip() for x in data if x.strip()]
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = None
+        if data is not None:
+            if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+                sys.exit(2)
+            return [x.strip() for x in data if x.strip()]
     items = []
     for line in raw.splitlines():
-        buf, depth = [], 0
+        buf, depth, escaped, in_bracket = [], 0, False, False
         for ch in line:
-            if ch == "{":
+            if escaped:
+                escaped = False
+                buf.append(ch)
+                continue
+            if ch == "\\":
+                escaped = True
+                buf.append(ch)
+                continue
+            if in_bracket:
+                if ch == "]":
+                    in_bracket = False
+                buf.append(ch)
+                continue
+            if ch == "[":
+                in_bracket = True
+                buf.append(ch)
+            elif ch == "{":
                 depth += 1
                 buf.append(ch)
             elif ch == "}":
@@ -258,10 +355,7 @@ def load_list(env_name: str) -> list[str]:
 includes = load_list("INCLUDE_PATTERNS")
 excludes = load_list("EXCLUDE_PATTERNS")
 for p in includes + excludes:
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p):
-        sys.exit(3)
-    if p.startswith(("#", ";", "+ ", "- ", "! ")):
-        sys.exit(4)
+    validate_pattern(p)
 
 if not includes and not excludes:
     print("false")
@@ -300,9 +394,36 @@ if [ -n "${MAX_AGE:-}" ]; then
   RCLONE_ARGS+=(--max-age "${MAX_AGE}")
 fi
 
+report_rclone_failure() {
+  local op="$1"
+  local raw_err=""
+  if [ -f "${RCLONE_ERR}" ]; then
+    raw_err="$(cat "${RCLONE_ERR}")"
+  fi
+  local hint="Check Google Drive folder sharing, network connectivity, and rclone arguments."
+  if printf '%s' "${raw_err}" | grep -Eqi '401|invalid_grant|token expired|unauthenticated|invalid credentials'; then
+    hint="Authentication failed (401/expired/invalid_grant). Verify GDRIVE_SA_JSON or refresh GDRIVE_ACCESS_TOKEN."
+  elif printf '%s' "${raw_err}" | grep -Eqi '403|permission|insufficient|forbidden|shared drive|team drive'; then
+    hint="Access denied (403). Confirm the Service Account/token has Viewer access and set gdrive_team_drive_id for Shared Drives."
+  elif printf '%s' "${raw_err}" | grep -Eqi '429|ratelimit|rate limit|quota'; then
+    hint="Google Drive API rate limit reached (429). Retry later or reduce sync frequency."
+  elif printf '%s' "${raw_err}" | grep -Eqi '404|not found|file not found|directory not found'; then
+    hint="Source folder not found (404). Verify GDRIVE_FOLDER_ID and sharing permissions."
+  fi
+  emit_error_code "PULL_FAILED"
+  echo "::error::${op} failed. ${hint}"
+  if [ "${DEBUG_LISTING:-false}" = "true" ] && [ -n "${raw_err}" ]; then
+    echo "[DEBUG] Sanitized ${op} stderr: $(safe_log_val "${raw_err}")"
+  elif [ -n "${raw_err}" ]; then
+    echo "[INFO] Detailed rclone stderr is redacted when debug_listing=false."
+  fi
+  exit 1
+}
+
 echo "[INFO] Checking source folder summary (count & total size only):"
-if ! SIZE_JSON="$("${RCLONE_BIN}" size --json "gdrive_outbox:" "${RCLONE_ARGS[@]}")"; then
-  fail_with "PULL_FAILED" "rclone size failed for Google Drive source folder."
+: > "${RCLONE_ERR}"
+if ! SIZE_JSON="$("${RCLONE_BIN}" size --json "gdrive_outbox:" "${RCLONE_ARGS[@]}" 2>"${RCLONE_ERR}")"; then
+  report_rclone_failure "rclone size"
 fi
 
 if ! python3 - "${SIZE_JSON}" "${MAX_RAW_FILES}" "${MAX_RAW_BYTES}" "${WARN_RAW_FILES}" "${WARN_RAW_BYTES}" "${GITHUB_OUTPUT:-}" << 'PYSIZE'
@@ -340,14 +461,16 @@ then
 fi
 
 echo "[INFO] Checking for duplicate relative paths in source folder..."
-if ! "${RCLONE_BIN}" lsf -R --files-only "gdrive_outbox:" "${RCLONE_ARGS[@]}" > "${LSF_FILE}"; then
-  fail_with "PULL_FAILED" "rclone lsf failed for Google Drive source folder."
+: > "${RCLONE_ERR}"
+if ! "${RCLONE_BIN}" lsf -R --files-only "gdrive_outbox:" "${RCLONE_ARGS[@]}" > "${LSF_FILE}" 2>"${RCLONE_ERR}"; then
+  report_rclone_failure "rclone lsf"
 fi
 
 if ! python3 - "${DEBUG_LISTING:-false}" "${LSF_FILE}" "${GITHUB_OUTPUT:-}" << 'PYDUP'
 import collections
 import re
 import sys
+import unicodedata
 
 debug_listing = sys.argv[1].strip().lower() == "true"
 lsf_path = sys.argv[2]
@@ -362,21 +485,26 @@ def safe_log_str(value: str) -> str:
 # Preserve leading/trailing spaces inside filenames; strip only line endings.
 with open(lsf_path, "r", encoding="utf-8", errors="replace") as fh:
     paths = [line.rstrip("\r\n") for line in fh if line.rstrip("\r\n") != ""]
-counts = collections.Counter(paths)
-dups = sorted(p for p, c in counts.items() if c > 1)
-if dups:
+groups = collections.defaultdict(list)
+for p in paths:
+    key = unicodedata.normalize("NFC", p).casefold()
+    groups[key].append(p)
+dup_keys = sorted(k for k, items in groups.items() if len(items) > 1)
+if dup_keys:
     if out_file:
         with open(out_file, "a", encoding="utf-8") as fh:
             fh.write("error_code=DUPLICATE_DRIVE_PATH\n")
     print(
-        f"::error::Found {len(dups)} duplicate relative path(s) in Google Drive source folder. "
-        "rclone silently skips duplicate names; rename, deduplicate, or remove colliding files/exports before re-running."
+        f"::error::Found {len(dup_keys)} duplicate relative path(s) in Google Drive source folder (NFC/casefold). "
+        "rclone silently skips or collides on duplicate names; rename, deduplicate, or remove colliding files/exports before re-running."
     )
     if debug_listing:
-        for p in dups[:100]:
-            print(f"  - duplicate ({counts[p]}x): {safe_log_str(p)}")
-        if len(dups) > 100:
-            print(f"  ... ({len(dups) - 100} more)")
+        for k in dup_keys[:100]:
+            items = groups[k]
+            display = " | ".join(safe_log_str(x) for x in sorted(set(items)))
+            print(f"  - duplicate ({len(items)}x): {display}")
+        if len(dup_keys) > 100:
+            print(f"  ... ({len(dup_keys) - 100} more)")
     else:
         print("[INFO] Duplicate paths are redacted when debug_listing=false.")
     sys.exit(1)
@@ -392,8 +520,9 @@ fi
 
 echo "[INFO] Downloading files from gdrive_outbox..."
 DL_START="$(date +%s)"
-if ! "${RCLONE_BIN}" copy "gdrive_outbox:" "${RAW_DIR}" "${RCLONE_ARGS[@]}"; then
-  fail_with "PULL_FAILED" "rclone copy failed while downloading from Google Drive."
+: > "${RCLONE_ERR}"
+if ! "${RCLONE_BIN}" copy "gdrive_outbox:" "${RAW_DIR}" "${RCLONE_ARGS[@]}" 2>"${RCLONE_ERR}"; then
+  report_rclone_failure "rclone copy"
 fi
 DL_END="$(date +%s)"
 echo "[TIMING] Download phase took $((DL_END - DL_START))s"

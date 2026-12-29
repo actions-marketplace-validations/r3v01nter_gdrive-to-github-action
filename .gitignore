@@ -12,6 +12,9 @@ id_dsa*
 *.p12
 *secret*.json
 *credential*.json
+service-account*.json
+rclone.conf
+.envrc
 *.token
 
 # OS & editor temporary files

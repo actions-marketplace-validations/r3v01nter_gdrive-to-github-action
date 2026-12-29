@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import gzip
 import hashlib
 import io
+import json
 import os
 import pathlib
 import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import warnings
@@ -26,9 +30,15 @@ GUARDRAILS_PATH = SRC_DIR / "guardrails.py"
 sys.path.insert(0, str(SRC_DIR))
 import guardrails  # noqa: E402
 
+def _make_jwt(header: dict, payload: dict, sig_char: str = "c") -> str:
+    h = base64.urlsafe_b64encode(json.dumps(header, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode("ascii")
+    p = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode("ascii")
+    return f"{h}.{p}.{sig_char * 16}"
+
+
 # Construct synthetic tokens dynamically so CI secret hygiene never flags test source.
 FAKE_PRIV = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIB"
-FAKE_JWT = "eyJ" + "a" * 16 + ".eyJ" + "b" * 16 + "." + "c" * 16
+FAKE_JWT = _make_jwt({"alg": "HS256", "typ": "JWT"}, {"sub": "1234567890", "role": "test"})
 FAKE_BEARER = "Authorization: " + "Bearer " + "x" * 28
 FAKE_DB = "postgres://" + "admin" + ":" + "s3cr3tPass" + "@db.local/app"
 FAKE_GH = "ghp" + "_" + "Z" * 24
@@ -69,6 +79,8 @@ class GuardrailsTestSuite(unittest.TestCase):
         max_raw_bytes: int = guardrails.DEFAULT_MAX_RAW_BYTES,
         max_single_bytes: int = guardrails.DEFAULT_MAX_SINGLE_BYTES,
         max_unzip_total: int = guardrails.DEFAULT_MAX_UNZIP_TOTAL,
+        allow_build_config_files: bool = False,
+        max_zip_entries: int = guardrails.DEFAULT_MAX_ZIP_ENTRIES,
     ):
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
@@ -93,6 +105,8 @@ class GuardrailsTestSuite(unittest.TestCase):
                 max_raw_bytes=max_raw_bytes,
                 max_single_bytes=max_single_bytes,
                 max_unzip_total=max_unzip_total,
+                allow_build_config_files=allow_build_config_files,
+                max_zip_entries=max_zip_entries,
             )
             return result
 
@@ -933,6 +947,281 @@ class GuardrailsTestSuite(unittest.TestCase):
 
         res = self._run_case(setup_clean_bins)
         self.assertEqual(res.staged_count, 2)
+
+    def test_m01_symlink_ancestor_blocked_in_guardrails(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unsupported on platform")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            repo_root = td_path / "repo"
+            raw_dir.mkdir()
+            (repo_root / "real_docs").mkdir(parents=True)
+            (raw_dir / "note.md").write_text("ok", encoding="utf-8")
+            try:
+                os.symlink(repo_root / "real_docs", repo_root / "alias_docs")
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            with self.assertRaises(guardrails.GuardrailError) as ctx:
+                guardrails.run_guardrails(
+                    raw_dir,
+                    stage_dir,
+                    repo_root / "alias_docs" / "inbox",
+                    repo_root=repo_root,
+                )
+            self.assertEqual(ctx.exception.error_code, "PROTECTED_PATH_BLOCKED")
+
+    def test_m04_container_magic_office_tar_gzip_and_unsupported(self):
+        # Disguised ZIP (.md) -> DISGUISED_ARCHIVE
+        def setup_disguised_md(raw: pathlib.Path, target: pathlib.Path):
+            with zipfile.ZipFile(raw / "bundle.md", "w") as zf:
+                zf.writestr("hello.txt", "hi")
+
+        with self.assertRaises(guardrails.GuardrailError) as ctx:
+            self._run_case(setup_disguised_md)
+        self.assertEqual(ctx.exception.error_code, "DISGUISED_ARCHIVE")
+
+        # Nested disguised ZIP (inner.jar inside outer.zip) -> DISGUISED_ARCHIVE
+        def setup_nested_jar(raw: pathlib.Path, target: pathlib.Path):
+            inner = io.BytesIO()
+            with zipfile.ZipFile(inner, "w") as izf:
+                izf.writestr("payload.txt", "x")
+            with zipfile.ZipFile(raw / "outer.zip", "w") as ozf:
+                ozf.writestr("lib/inner.jar", inner.getvalue())
+
+        with self.assertRaises(guardrails.GuardrailError) as ctx_jar:
+            self._run_case(setup_nested_jar)
+        self.assertEqual(ctx_jar.exception.error_code, "DISGUISED_ARCHIVE")
+
+        # Clean .pptx passes; secret-bearing .docx and .pptx fail closed
+        def setup_clean_pptx(raw: pathlib.Path, target: pathlib.Path):
+            with zipfile.ZipFile(raw / "deck.pptx", "w") as zf:
+                zf.writestr("ppt/slides/slide1.xml", "<a:t>Hello slides</a:t>")
+
+        self.assertEqual(self._run_case(setup_clean_pptx).staged_count, 1)
+
+        for ext, inner_path in ((".docx", "word/document.xml"), (".pptx", "ppt/slides/slide1.xml")):
+            with self.subTest(office_ext=ext):
+                def setup_secret_office(raw: pathlib.Path, target: pathlib.Path, e=ext, ip=inner_path):
+                    with zipfile.ZipFile(raw / f"secret{e}", "w") as zf:
+                        zf.writestr(ip, f"<t>{FAKE_GH}</t>")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_off:
+                    self._run_case(setup_secret_office)
+                self.assertEqual(ctx_off.exception.error_code, "SECRET_DETECTED")
+                self.assertNotIn(FAKE_GH, str(ctx_off.exception))
+
+        # .tar.gz and .gz containing secret -> SECRET_DETECTED
+        def setup_targz(raw: pathlib.Path, target: pathlib.Path):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                data = ("tok=" + FAKE_GH).encode("utf-8")
+                ti = tarfile.TarInfo("dir/secret.txt")
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            (raw / "pack.tar.gz").write_bytes(buf.getvalue())
+
+        with self.assertRaises(guardrails.GuardrailError) as ctx_tg:
+            self._run_case(setup_targz)
+        self.assertEqual(ctx_tg.exception.error_code, "SECRET_DETECTED")
+
+        def setup_gz(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "blob.gz").write_bytes(gzip.compress(("tok=" + FAKE_GH).encode("utf-8")))
+
+        with self.assertRaises(guardrails.GuardrailError) as ctx_gz:
+            self._run_case(setup_gz)
+        self.assertEqual(ctx_gz.exception.error_code, "SECRET_DETECTED")
+
+        # 7z and RAR magics -> UNSUPPORTED_ARCHIVE
+        for fname, magic in (("a.7z", b"7z\xbc\xaf\x27\x1c\x00\x04"), ("b.rar", b"Rar!\x1a\x07\x01\x00")):
+            with self.subTest(archive=fname):
+                def setup_unsup(raw: pathlib.Path, target: pathlib.Path, fn=fname, m=magic):
+                    (raw / fn).write_bytes(m + b"\x00" * 16)
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_un:
+                    self._run_case(setup_unsup)
+                self.assertEqual(ctx_un.exception.error_code, "UNSUPPORTED_ARCHIVE")
+
+    def test_m05_deep_utf32_glued_jwt_overlap_zerowidth_and_gcp_gap(self):
+        # Build genuine non-eyJ JWTs starting with eyI and ewog
+        jwt_eyi_hdr = base64.urlsafe_b64encode(b'{" alg":"HS256"}').rstrip(b"=").decode("ascii")
+        jwt_eyi_pay = base64.urlsafe_b64encode(b'{"sub":"u123"}').rstrip(b"=").decode("ascii")
+        jwt_eyi = f"{jwt_eyi_hdr}.{jwt_eyi_pay}." + "c" * 16
+        self.assertTrue(jwt_eyi.startswith("eyI"), msg=jwt_eyi)
+        jwt_ewog_hdr = base64.urlsafe_b64encode(b'{\n "alg":"HS256"}').rstrip(b"=").decode("ascii")
+        jwt_ewog_pay = base64.urlsafe_b64encode(b'{"sub":"u456"}').rstrip(b"=").decode("ascii")
+        jwt_ewog = f"{jwt_ewog_hdr}.{jwt_ewog_pay}." + "s" * 16
+        self.assertTrue(jwt_ewog.startswith("ewog"), msg=jwt_ewog)
+
+        # Long 2500-char JWT crossing the 1 MiB chunk boundary
+        long_jwt = _make_jwt({"alg": "HS256", "typ": "JWT"}, {"pad": "x" * 1800}, sig_char="z")
+        self.assertGreater(len(long_jwt), 2400)
+
+        # Zero-width obfuscated token & \uXXXX JSON escape
+        zw_tok = FAKE_GH[:3] + "\u200b" + FAKE_GH[3:]
+        u_esc_tok = "\\u0067" + FAKE_GH[1:]
+
+        # Large-gap GCP SA JSON (> 600 chars between type and private_key)
+        big_gap_sa = '{"type":"service_account","note":"' + ("a" * 2000) + '","private_key":"-----BEGIN ' + 'PRIVATE KEY-----\\nMIIB"}'
+
+        cases = {
+            "png_utf32le.bin": (b"\x89PNG\r\n\x1a\n" + b"\x00" * 12 + ("tok=" + FAKE_GH).encode("utf-32-le"), "GITHUB_TOKEN"),
+            "hdr8192_utf32le.txt": (b"A" * 8192 + ("tok=" + FAKE_GH).encode("utf-32-le"), "GITHUB_TOKEN"),
+            "utf16_ascii_tail.bin": (("header text\n" * 40).encode("utf-16-le") + ("tok=" + FAKE_GH).encode("ascii"), "GITHUB_TOKEN"),
+            "elf_glued_ghp.bin": (b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8 + b"ELF" + FAKE_GH.encode("ascii"), "GITHUB_TOKEN"),
+            "nul_aaaa_glued.bin": (b"\x00" * 1000 + b"AAAA" + FAKE_GH.encode("ascii"), "GITHUB_TOKEN"),
+            "jwt_eyi.txt": (jwt_eyi.encode("utf-8"), "JWT"),
+            "jwt_ewog.txt": (jwt_ewog.encode("utf-8"), "JWT"),
+            "jwt_cross_chunk.txt": (("p" * (1024 * 1024 - 101) + " ").encode("utf-8") + long_jwt.encode("utf-8"), "JWT"),
+            "zerowidth.txt": (zw_tok.encode("utf-8"), "GITHUB_TOKEN"),
+            "json_uescape.txt": (u_esc_tok.encode("utf-8"), "GITHUB_TOKEN"),
+            "gcp_large_gap.txt": (big_gap_sa.encode("utf-8"), "GCP_SA_JSON"),
+        }
+        for name, (payload, expected_rule) in cases.items():
+            with self.subTest(case=name):
+                def setup(raw: pathlib.Path, target: pathlib.Path, fn=name, p=payload):
+                    (raw / fn).write_bytes(p)
+
+                with self.assertRaisesRegex(guardrails.GuardrailError, f"SUSPECTED_SECRET:{expected_rule}") as ctx:
+                    self._run_case(setup)
+                self.assertEqual(ctx.exception.error_code, "SECRET_DETECTED")
+
+    def test_m06_path_sensitive_rules_and_generic_high_entropy(self):
+        sensitive_paths = (
+            ".aws/credentials",
+            ".docker/config.json",
+            ".kube/config",
+            "gcp/application_default_credentials.json",
+            ".ssh/config",
+            ".ssh/authorized_keys",
+            "gcloud/credentials.db",
+        )
+        for sp in sensitive_paths:
+            with self.subTest(sensitive_path=sp):
+                def setup(raw: pathlib.Path, target: pathlib.Path, p=sp):
+                    fp = raw / p
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text("stub", encoding="utf-8")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx:
+                    self._run_case(setup)
+                self.assertEqual(ctx.exception.error_code, "SECRET_DETECTED")
+
+        # High-entropy generic password / api_key assignments blocked
+        for label, line in (
+            ("password", "password=" + "Tr0ub4dor&X9!mK2qZ8w"),
+            ("api_key", 'api_key: "' + "aB3dE5fG7hJ9kL1mN3pQ" + '"'),
+        ):
+            with self.subTest(generic=label):
+                def setup_gen(raw: pathlib.Path, target: pathlib.Path, ln=line):
+                    (raw / "cfg.yaml").write_text(ln + "\n", encoding="utf-8")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_g:
+                    self._run_case(setup_gen)
+                self.assertEqual(ctx_g.exception.error_code, "SECRET_DETECTED")
+
+        # Placeholders still allowed
+        def setup_ph(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "docs.md").write_text(
+                "password=<your_strong_password_here>\n"
+                "api_key=example_placeholder_value_1234\n"
+                "client_secret=synthetic_dummy_secret_value\n",
+                encoding="utf-8",
+            )
+
+        self.assertEqual(self._run_case(setup_ph).staged_count, 1)
+
+    def test_m07_tiered_protection_and_allow_build_config_files(self):
+        for p in (".gitconfig", "proj.code-workspace", ".pip/pip.conf", ".circleci/config.yml", ".zed/settings.json", "Jenkinsfile"):
+            with self.subTest(permanent=p):
+                def setup(raw: pathlib.Path, target: pathlib.Path, path=p):
+                    with zipfile.ZipFile(raw / "perm.zip", "w") as zf:
+                        zf.writestr(path, "x")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx:
+                    self._run_case(setup, allow_agent_config_files=True, allow_build_config_files=True)
+                self.assertEqual(ctx.exception.error_code, "PROTECTED_PATH_BLOCKED")
+
+        for ap in (".trae/rules.md", ".muserules", ".goosehints"):
+            with self.subTest(agent=ap):
+                def setup_a(raw: pathlib.Path, target: pathlib.Path, path=ap):
+                    with zipfile.ZipFile(raw / "ag.zip", "w") as zf:
+                        zf.writestr(path, "rules")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_a:
+                    self._run_case(setup_a, allow_agent_config_files=False)
+                self.assertEqual(ctx_a.exception.error_code, "AGENT_CONFIG_BLOCKED")
+
+        for bp in ("Makefile", "pyproject.toml", "setup.py", "build.rs", ".cargo/config.toml", ".yarnrc.yml"):
+            with self.subTest(build=bp):
+                def setup_b(raw: pathlib.Path, target: pathlib.Path, path=bp):
+                    with zipfile.ZipFile(raw / "bld.zip", "w") as zf:
+                        zf.writestr(path, "all:\n\techo ok\n")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx_b:
+                    self._run_case(setup_b, allow_build_config_files=False)
+                self.assertEqual(ctx_b.exception.error_code, "BUILD_CONFIG_BLOCKED")
+
+        def setup_mk(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "Makefile").write_text("all:\n\techo ok\n", encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            res = self._run_case(setup_mk, allow_build_config_files=True)
+        self.assertEqual(res.staged_count, 1)
+        self.assertIn("::warning::allow_build_config_files=true", buf.getvalue())
+
+    def test_m12_zip_preflight_eocd_and_20000_dir_bomb(self):
+        # Synthetic EOCD claiming 15,000 entries rejected BEFORE zipfile.ZipFile()
+        fake_eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 15000, 15000, 0, 0, 0)
+
+        def setup_eocd(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "spoof_eocd.zip").write_bytes(fake_eocd)
+
+        with mock.patch.object(zipfile, "ZipFile", side_effect=AssertionError("ZipFile must not be opened before EOCD preflight")):
+            with self.assertRaises(guardrails.GuardrailError) as ctx:
+                self._run_case(setup_eocd, max_zip_entries=10000)
+            self.assertEqual(ctx.exception.error_code, "ZIP_FILE_COUNT_EXCEEDED")
+
+        # Real 20,000-directory-entry ZIP bomb blocked by preflight EOCD check
+        def setup_dir_bomb(raw: pathlib.Path, target: pathlib.Path):
+            with zipfile.ZipFile(raw / "dirbomb.zip", "w", zipfile.ZIP_STORED) as zf:
+                for idx in range(20000):
+                    zf.writestr(f"d{idx}/", b"")
+
+        with self.assertRaises(guardrails.GuardrailError) as ctx2:
+            self._run_case(setup_dir_bomb, max_zip_entries=10000)
+        self.assertEqual(ctx2.exception.error_code, "ZIP_FILE_COUNT_EXCEEDED")
+
+    def test_m13_unicode_nfc_casefold_and_windows_bidi(self):
+        def setup_nfc_nfd(raw: pathlib.Path, target: pathlib.Path):
+            with zipfile.ZipFile(raw / "u.zip", "w") as zf:
+                zf.writestr("caf\u00e9.md", "nfc")
+                zf.writestr("cafe\u0301.md", "nfd")
+
+        with self.assertRaises(guardrails.GuardrailError) as ctx:
+            self._run_case(setup_nfc_nfd)
+        self.assertEqual(ctx.exception.error_code, "CASE_COLLISION")
+
+        def setup_sharp_s(raw: pathlib.Path, target: pathlib.Path):
+            with zipfile.ZipFile(raw / "de.zip", "w") as zf:
+                zf.writestr("STRASSE.txt", "a")
+                zf.writestr("stra\u00dfe.txt", "b")
+
+        with self.assertRaises(guardrails.GuardrailError) as ctx2:
+            self._run_case(setup_sharp_s)
+        self.assertEqual(ctx2.exception.error_code, "CASE_COLLISION")
+
+        for bn in ("COM\u00b9.txt", "CONIN$", "bidi_\u202etxt.md"):
+            with self.subTest(bad=bn):
+                def setup_w(raw: pathlib.Path, target: pathlib.Path, name=bn):
+                    with zipfile.ZipFile(raw / "wb.zip", "w") as zf:
+                        zf.writestr(name, "x")
+
+                with self.assertRaises(guardrails.GuardrailError) as ctx3:
+                    self._run_case(setup_w)
+                self.assertEqual(ctx3.exception.error_code, "WINDOWS_UNSAFE_FILENAME")
 
 
 if __name__ == "__main__":

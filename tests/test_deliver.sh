@@ -654,6 +654,8 @@ if printf '%s' "${IGN_Q_LOG}" | grep -q 'secret_drop_1.ignored'; then
 fi
 grep -q '| Ignored by .gitignore | 2 |' "${SUM_IGN_Q}"
 
+# M-02: clean untracked ignored files before re-running the debug_listing test.
+rm -f "${CASE_IGN}/work/inbox/gdrive/secret_drop_"*.ignored
 OUT_IGN_D="${CASE_IGN}/out_d.txt"
 : > "${OUT_IGN_D}"
 IGN_D_LOG="$(
@@ -1393,9 +1395,9 @@ LBL_OUT="$(
     bash "${DELIVER_SH}" --open-pr 2>&1
 )"
 [ "$(get_out "${OUT_LBL}" pr_url)" = "https://github.com/example/repo/pull/105" ]
-grep -q -- '--title chore(sync): custom Drive update' "${LBL_LOG}"
-grep -q -- '--add-label sync' "${LBL_LOG}"
-grep -q -- '--add-label missing-lbl' "${LBL_LOG}"
+grep -q -- '--title=chore(sync): custom Drive update' "${LBL_LOG}"
+grep -q -- '--add-label=sync' "${LBL_LOG}"
+grep -q -- '--add-label=missing-lbl' "${LBL_LOG}"
 if ! printf '%s' "${LBL_OUT}" | grep -q "::warning::Failed to apply label 'missing-lbl'"; then
   echo "::error::[FAIL] missing label did not emit ::warning:: ${LBL_OUT}"
   exit 1
@@ -1499,19 +1501,22 @@ fi
 [ -f "${CASE_RT}/work/inbox/gdrive/a.md" ]
 chmod -x "${CASE_RT}/stage/keep.md"
 
-# 16d. F-08: nested .github path is NOT excluded by anchored --exclude='/.github'
+# 16d. M-09: independent defense in deliver.sh rejects nested .github in STAGE_DIR
 mkdir -p "${CASE_RT}/stage/docs/.github"
 printf 'nested file\n' > "${CASE_RT}/stage/docs/.github/note.md"
 OUT_RT5="${CASE_RT}/out_rt5.txt"
 : > "${OUT_RT5}"
-(
+if (
   cd "${CASE_RT}/work"
   env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     PUSH_MODE=direct STAGED_COUNT=2 STAGED_BYTES=17 \
     GITHUB_OUTPUT="${OUT_RT5}" bash "${DELIVER_SH}"
-)
-[ -f "${CASE_RT}/work/inbox/gdrive/docs/.github/note.md" ]
-git -C "${CASE_RT}/work" show HEAD:inbox/gdrive/docs/.github/note.md | grep -qx 'nested file'
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] M-09 nested .github in STAGE_DIR should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_RT5}" error_code)" = "PROTECTED_PATH_BLOCKED" ]
+rm -rf "${CASE_RT}/stage/docs"
 
 # 16e. F-20: PR_TREE_UNCHANGED=true still applies PR_LABELS idempotently on existing open PR
 UNCH_BIN="${CASE_RT}/unch_bin"
@@ -1543,8 +1548,213 @@ OUT_RT6="${CASE_RT}/out_rt6.txt"
     bash "${DELIVER_SH}" --open-pr
 )
 [ "$(get_out "${OUT_RT6}" pr_url)" = "https://github.com/example/repo/pull/202" ]
-grep -q -- '--add-label sync' "${UNCH_LOG}"
-grep -q -- '--add-label keep' "${UNCH_LOG}"
+grep -q -- '--add-label=sync' "${UNCH_LOG}"
+grep -q -- '--add-label=keep' "${UNCH_LOG}"
 echo "[PASS] f05-f06-f07-f08-f20-redteam-regressions"
+
+# --- 17. M-01: target_subdir traversing a symlink alias (alias -> docs) fails closed ---
+CASE_M01="$(setup_repo m01_sym)"
+mkdir -p "${CASE_M01}/work/docs"
+printf 'original\n' > "${CASE_M01}/work/docs/important.md"
+git -C "${CASE_M01}/work" add docs/important.md
+git -C "${CASE_M01}/work" commit -q -m "add docs"
+git -C "${CASE_M01}/work" push -q origin main
+printf 'uncommitted change\n' > "${CASE_M01}/work/docs/important.md"
+ln -s "docs" "${CASE_M01}/work/alias"
+printf 'overwrite\n' > "${CASE_M01}/stage/important.md"
+OUT_M01="${CASE_M01}/out_m01.txt"
+: > "${OUT_M01}"
+if (
+  cd "${CASE_M01}/work"
+  env STAGE_DIR="${CASE_M01}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="alias" \
+    PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=10 \
+    GITHUB_OUTPUT="${OUT_M01}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] M-01 symlink alias target_subdir should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_M01}" error_code)" = "PROTECTED_PATH_BLOCKED" ]
+grep -qx 'uncommitted change' "${CASE_M01}/work/docs/important.md"
+echo "[PASS] m01-symlink-alias-target-subdir-blocked"
+
+# --- 18. M-02: ignored untracked file collision blocked in both non-mirror and mirror modes ---
+CASE_M02="$(setup_repo m02_ign)"
+printf '*.local\n' > "${CASE_M02}/work/.gitignore"
+git -C "${CASE_M02}/work" add .gitignore
+git -C "${CASE_M02}/work" commit -q -m "ignore *.local"
+git -C "${CASE_M02}/work" push -q origin main
+printf 'precious local\n' > "${CASE_M02}/work/inbox/gdrive/notes.local"
+printf 'incoming drive\n' > "${CASE_M02}/stage/notes.local"
+
+OUT_M02A="${CASE_M02}/out_m02a.txt"
+: > "${OUT_M02A}"
+if (
+  cd "${CASE_M02}/work"
+  env STAGE_DIR="${CASE_M02}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=15 \
+    GITHUB_OUTPUT="${OUT_M02A}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] M-02 non-mirror ignored untracked collision should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_M02A}" error_code)" = "DIRTY_WORKTREE" ]
+grep -qx 'precious local' "${CASE_M02}/work/inbox/gdrive/notes.local"
+
+rm -f "${CASE_M02}/stage/notes.local"
+printf 'keep\n' > "${CASE_M02}/stage/keep.md"
+OUT_M02B="${CASE_M02}/out_m02b.txt"
+: > "${OUT_M02B}"
+if (
+  cd "${CASE_M02}/work"
+  env STAGE_DIR="${CASE_M02}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_M02B}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] M-02 mirror mode ignored untracked deletion should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_M02B}" error_code)" = "DIRTY_WORKTREE" ]
+grep -qx 'precious local' "${CASE_M02}/work/inbox/gdrive/notes.local"
+echo "[PASS] m02-ignored-untracked-collision-blocked"
+
+# --- 19. M-03: mirror_delete=true blocks deleting permanent protected paths with zero token ---
+CASE_M03="$(setup_repo m03_prot)"
+mkdir -p "${CASE_M03}/work/inbox/gdrive/.vscode"
+printf '*.tmp\n' > "${CASE_M03}/work/inbox/gdrive/.gitignore"
+printf '* text=auto\n' > "${CASE_M03}/work/inbox/gdrive/.gitattributes"
+printf '{}\n' > "${CASE_M03}/work/inbox/gdrive/.vscode/settings.json"
+git -C "${CASE_M03}/work" add -A inbox/gdrive
+git -C "${CASE_M03}/work" commit -q -m "add protected files in target subdir"
+git -C "${CASE_M03}/work" push -q origin main
+printf 'keep\n' > "${CASE_M03}/stage/keep.md"
+OUT_M03="${CASE_M03}/out_m03.txt"
+: > "${OUT_M03}"
+if (
+  cd "${CASE_M03}/work"
+  env STAGE_DIR="${CASE_M03}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_M03}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] M-03 mirror_delete PREVIEW must block permanent protected paths"
+  exit 1
+fi
+[ "$(get_out "${OUT_M03}" error_code)" = "PROTECTED_PATH_BLOCKED" ]
+[ -z "$(get_out "${OUT_M03}" delete_snapshot_token)" ]
+[ -f "${CASE_M03}/work/inbox/gdrive/.gitignore" ]
+[ -f "${CASE_M03}/work/inbox/gdrive/.gitattributes" ]
+[ -f "${CASE_M03}/work/inbox/gdrive/.vscode/settings.json" ]
+echo "[PASS] m03-mirror-delete-protects-permanent-paths"
+
+# --- 20. M-09: FIFO inside STAGE_DIR fails closed immediately without hanging ---
+CASE_M09="$(setup_repo m09_fifo)"
+if command -v mkfifo >/dev/null 2>&1; then
+  mkfifo "${CASE_M09}/stage/pipe_trap"
+  OUT_M09="${CASE_M09}/out_m09.txt"
+  : > "${OUT_M09}"
+  if (
+    cd "${CASE_M09}/work"
+    env STAGE_DIR="${CASE_M09}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+      PUSH_MODE=direct STAGED_COUNT=0 STAGED_BYTES=0 \
+      GITHUB_OUTPUT="${OUT_M09}" bash "${DELIVER_SH}"
+  ) >/dev/null 2>&1; then
+    echo "::error::[FAIL] M-09 FIFO in STAGE_DIR should fail closed"
+    exit 1
+  fi
+  [ "$(get_out "${OUT_M09}" error_code)" = "INVALID_INPUT" ]
+  echo "[PASS] m09-fifo-in-stage-dir-fails-closed"
+else
+  echo "[SKIP] m09-fifo-in-stage-dir-fails-closed (mkfifo unavailable)"
+fi
+
+# --- 21. M-14: PR title sync on unchanged tree, [bot] label, ls-remote failure, invalid UTF-8 filename ---
+CASE_M14="$(setup_repo m14_cli)"
+M14_BIN="${CASE_M14}/bin"
+M14_LOG="${CASE_M14}/gh.log"
+mkdir -p "${M14_BIN}"
+: > "${M14_LOG}"
+cat > "${M14_BIN}/gh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "${M14_LOG}"
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "list" ]; then
+  echo "https://github.com/example/repo/pull/303"
+  exit 0
+fi
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
+  echo "Old PR Title"
+  exit 0
+fi
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "edit" ]; then
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${M14_BIN}/gh"
+OUT_M14A="${CASE_M14}/out_m14a.txt"
+: > "${OUT_M14A}"
+(
+  cd "${CASE_M14}/work"
+  env PATH="${M14_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="sync/gdrive" PR_BASE="main" PR_COMMIT="abc1234" \
+    PR_TREE_UNCHANGED="true" CUSTOM_PR_TITLE="New Custom Title" \
+    PR_LABELS='[bot],sync' CLEAN_SUBDIR="inbox/gdrive" \
+    GITHUB_OUTPUT="${OUT_M14A}" bash "${DELIVER_SH}" --open-pr
+)
+[ "$(get_out "${OUT_M14A}" pr_url)" = "https://github.com/example/repo/pull/303" ]
+grep -q '^pr view ' "${M14_LOG}"
+grep -q -- '--title=New Custom Title' "${M14_LOG}"
+grep -q -- '--add-label=\[bot\]' "${M14_LOG}"
+grep -q -- '--add-label=sync' "${M14_LOG}"
+
+# ls-remote failure fails closed with PUSH_PERMANENT_ERROR (never swallowed as "missing branch")
+LSR_BIN="${CASE_M14}/lsr_bin"
+mkdir -p "${LSR_BIN}"
+cat > "${LSR_BIN}/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "ls-remote" ]; then
+  echo "fatal: simulated network error" >&2
+  exit 128
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "${LSR_BIN}/git"
+cp -r "${CASE_M14}/work/inbox/gdrive/." "${CASE_M14}/stage/"
+printf 'pr change\n' > "${CASE_M14}/stage/pr_change.md"
+OUT_M14B="${CASE_M14}/out_m14b.txt"
+: > "${OUT_M14B}"
+if (
+  cd "${CASE_M14}/work"
+  env PATH="${LSR_BIN}:${PATH}" STAGE_DIR="${CASE_M14}/stage" IS_ROOT_TARGET=false \
+    CLEAN_SUBDIR="inbox/gdrive" PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=36 \
+    GITHUB_OUTPUT="${OUT_M14B}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] M-14 ls-remote failure should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_M14B}" error_code)" = "PUSH_PERMANENT_ERROR" ]
+
+# Invalid UTF-8 byte filename handled cleanly by bytes-safe PYIGNORE
+git -C "${CASE_M14}/work" checkout -q main
+printf '*.ign\n' > "${CASE_M14}/work/.gitignore"
+git -C "${CASE_M14}/work" add .gitignore
+git -C "${CASE_M14}/work" commit -q -m "add gitignore for utf8 test"
+git -C "${CASE_M14}/work" push -q origin main
+python3 - "${CASE_M14}/stage" << 'PYBADUTF8'
+import os, sys
+p = os.path.join(sys.argv[1].encode("utf-8"), b"bad_\xff_name.ign")
+with open(p, "wb") as fh:
+    fh.write(b"ignored bytes\n")
+PYBADUTF8
+OUT_M14C="${CASE_M14}/out_m14c.txt"
+: > "${OUT_M14C}"
+(
+  cd "${CASE_M14}/work"
+  env STAGE_DIR="${CASE_M14}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=6 STAGED_BYTES=50 \
+    GITHUB_OUTPUT="${OUT_M14C}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1
+[ "$(get_out "${OUT_M14C}" ignored_count)" = "1" ]
+echo "[PASS] m14-pr-title-bot-label-ls-remote-and-bytes-safe-pyignore"
 
 echo "All deliver.sh end-to-end tests passed."

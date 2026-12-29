@@ -50,6 +50,7 @@ grep -q '^unzip_archives=true$' "${TMP_DIR}/out.txt"
 grep -q '^export_google_docs=false$' "${TMP_DIR}/out.txt"
 grep -q '^google_docs_export_formats=md,csv,pptx,pdf$' "${TMP_DIR}/out.txt"
 grep -q '^allow_agent_config_files=false$' "${TMP_DIR}/out.txt"
+grep -q '^allow_build_config_files=false$' "${TMP_DIR}/out.txt"
 echo "[PASS] whitespace-target-subdir-fallback-to-var"
 
 run_validate INPUT_TARGET_SUBDIR="   " VAR_TARGET_SUBDIR="  " >/dev/null
@@ -57,11 +58,12 @@ grep -q '^clean_subdir=inbox/gdrive$' "${TMP_DIR}/out.txt"
 echo "[PASS] whitespace-target-subdir-fallback-to-default"
 
 # 2. Explicit booleans stay intact
-run_validate RAW_UNZIP_ARCHIVES="false" RAW_EXPORT_GOOGLE_DOCS="true" RAW_EXPORT_FORMATS="MD,PDF" RAW_ALLOW_AGENT_CONFIG_FILES="true" >/dev/null
+run_validate RAW_UNZIP_ARCHIVES="false" RAW_EXPORT_GOOGLE_DOCS="true" RAW_EXPORT_FORMATS="MD,PDF" RAW_ALLOW_AGENT_CONFIG_FILES="true" RAW_ALLOW_BUILD_CONFIG_FILES="true" >/dev/null
 grep -q '^unzip_archives=false$' "${TMP_DIR}/out.txt"
 grep -q '^export_google_docs=true$' "${TMP_DIR}/out.txt"
 grep -q '^google_docs_export_formats=md,pdf$' "${TMP_DIR}/out.txt"
 grep -q '^allow_agent_config_files=true$' "${TMP_DIR}/out.txt"
+grep -q '^allow_build_config_files=true$' "${TMP_DIR}/out.txt"
 echo "[PASS] boolean-flags-and-export-formats"
 
 # 3. Root target allowed without mirror_delete, forbidden with mirror_delete
@@ -272,5 +274,37 @@ if ! printf '%s\n' "${SA_MASK_LOG}" | grep -Fq '::add-mask::pk_line%252'; then
   exit 1
 fi
 echo "[PASS] f17-token-redaction-escaping-and-sa-pk"
+
+# 17. Task #20: empty {}, unclosed [, valid [a-z].md, allow_build_config_files, new protected target_subdirs, CONFIRM_DEL escaping
+assert_fail "patterns-empty-braces-blocked" "Invalid include_patterns" "INVALID_INPUT" \
+  RAW_INCLUDE_PATTERNS='*.{}'
+assert_fail "patterns-unclosed-bracket-blocked" "Invalid exclude_patterns" "INVALID_INPUT" \
+  RAW_EXCLUDE_PATTERNS='[abc'
+run_validate RAW_INCLUDE_PATTERNS='[a-z].md' >/dev/null
+grep -qxF 'include_patterns=["[a-z].md"]' "${TMP_DIR}/out.txt"
+echo "[PASS] m14-patterns-bracket-and-empty-brace-checks"
+
+assert_fail "invalid-allow-build-config-bool" "Invalid boolean value for allow_build_config_files" "INVALID_INPUT" \
+  RAW_ALLOW_BUILD_CONFIG_FILES="yes"
+assert_fail "protected-gitconfig-target-subdir" "protected directory" "PROTECTED_PATH_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".gitconfig"
+assert_fail "protected-code-workspace-target-subdir" "protected directory" "PROTECTED_PATH_BLOCKED" \
+  INPUT_TARGET_SUBDIR="dir/app.code-workspace"
+assert_fail "protected-pip-conf-target-subdir" "protected directory" "PROTECTED_PATH_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".pip/pip.conf"
+assert_fail "agent-trae-target-subdir-blocked" "AI agent config directory" "AGENT_CONFIG_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".trae/rules" RAW_ALLOW_AGENT_CONFIG_FILES="false"
+echo "[PASS] m07-validate-new-protected-and-build-flag"
+
+CONFIRM_INJ_LOG="$(run_validate RAW_MIRROR_DELETE="true" RAW_CONFIRM_MIRROR_DELETE='::evil%bad' 2>&1 || true)"
+if printf '%s\n' "${CONFIRM_INJ_LOG}" | grep -Eq '^::evil'; then
+  echo "::error::[FAIL] confirm_mirror_delete emitted raw workflow command"
+  exit 1
+fi
+if ! printf '%s\n' "${CONFIRM_INJ_LOG}" | grep -Fq '%25bad'; then
+  echo "::error::[FAIL] confirm_mirror_delete was not percent-escaped: ${CONFIRM_INJ_LOG}"
+  exit 1
+fi
+echo "[PASS] m14-confirm-mirror-delete-sanitized"
 
 echo "All validate.sh tests passed."

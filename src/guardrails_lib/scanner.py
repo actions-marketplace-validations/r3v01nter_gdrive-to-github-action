@@ -393,8 +393,8 @@ def run_guardrails(
                 error_code="UNSUPPORTED_ARCHIVE",
             )
 
-        # Unconditional ZIP structure sniffing (catches prepended-data SFX ZIPs on any extension).
-        if ext != ".zip" and is_zip_like_file(fp):
+        # Unconditional ZIP structure sniffing (catches prepended/trailing-padded SFX ZIPs on any extension).
+        if ext != ".zip" and is_zip_like_file(fp, deadline=deadline):
             if ext in OFFICE_ZIP_EXTS:
                 container_budget = ScanBudget(
                     max_bytes=max_unzip_total,

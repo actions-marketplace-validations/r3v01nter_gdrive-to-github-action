@@ -184,6 +184,7 @@ SENSITIVE_REGEXES: Tuple[re.Pattern[str], ...] = (
 
 SENSITIVE_PATH_REGEXES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|/)\.aws/credentials$", re.I),
+    re.compile(r"(?:^|/)\.aws/config$", re.I),
     re.compile(r"(?:^|/)\.docker/config\.json$", re.I),
     re.compile(r"(?:^|/)\.kube/config$", re.I),
     re.compile(r"(?:^|/)application_default_credentials\.json$", re.I),

@@ -1392,6 +1392,201 @@ class GuardrailsTestSuite(unittest.TestCase):
             (raw / "justfile").write_text("default:\n\techo ok\n", encoding="utf-8")
         self.assertEqual(self._run_case(setup_jf, allow_build_config_files=True).staged_count, 1)
 
+    def test_task22_strict_eocd_confusion_muse_70k_sfx_and_3layer_nested(self):
+        def _zip_bytes(entries: dict[str, bytes], *, comment: bytes = b"", force_zip64: bool = False) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, allowZip64=force_zip64) as zf:
+                for k, v in entries.items():
+                    zi = zipfile.ZipInfo(k)
+                    if force_zip64:
+                        zf.writestr(zi, v, compress_type=zipfile.ZIP_DEFLATED, compresslevel=None)
+                    else:
+                        zf.writestr(zi, v)
+                zf.comment = comment
+            return buf.getvalue()
+
+        def _with_comment(zip_blob: bytes, new_comment: bytes) -> bytes:
+            pos = zip_blob.rfind(b"PK\x05\x06")
+            assert pos != -1
+            return zip_blob[: pos + 20] + struct.pack("<H", len(new_comment)) + new_comment
+
+        def _build_zip64_single_file(name: str, payload: bytes, comment: bytes = b"") -> bytes:
+            fn = name.encode("utf-8")
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            local_hdr = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50, 45, 0x800, 0, 0, 0, crc, len(payload), len(payload), len(fn), 0,
+            )
+            cd_start = len(local_hdr) + len(fn) + len(payload)
+            cd_hdr = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50, 45, 45, 0x800, 0, 0, 0, crc, len(payload), len(payload),
+                len(fn), 0, 0, 0, 0, 0, 0,
+            )
+            cd_size = len(cd_hdr) + len(fn)
+            eocd64_off = cd_start + cd_size
+            eocd64 = struct.pack(
+                "<IQHHIIQQQQ",
+                0x06064B50, 44, 45, 45, 0, 0, 1, 1, cd_size, cd_start,
+            )
+            loc64 = struct.pack("<IIQI", 0x07064B50, 0, eocd64_off, 1)
+            eocd = struct.pack(
+                "<IHHHHIIH",
+                0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(comment),
+            )
+            return local_hdr + fn + payload + cd_hdr + fn + eocd64 + loc64 + eocd + comment
+
+        secret_bytes = ("tok=" + FAKE_GH).encode("utf-8")
+        fake_empty_eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 0, 0, 0, 0, 0)
+        fake_low_count_eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, 46, 0, 0)
+        fake_offset_eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 2, 2, 999, 12345, 0)
+
+        # 1. Normal Office ZIPs (.docx / .xlsx / .pptx): clean passes, secret blocks
+        for ext, xml_path in (
+            (".docx", "word/document.xml"),
+            (".xlsx", "xl/worksheets/sheet1.xml"),
+            (".pptx", "ppt/slides/slide1.xml"),
+        ):
+            with self.subTest(office_clean=ext):
+                def setup_oc(raw: pathlib.Path, target: pathlib.Path, e=ext, xp=xml_path):
+                    (raw / f"clean{e}").write_bytes(_zip_bytes({xp: b"<t>safe</t>"}))
+                self.assertEqual(self._run_case(setup_oc).staged_count, 1)
+            with self.subTest(office_secret=ext):
+                def setup_os(raw: pathlib.Path, target: pathlib.Path, e=ext, xp=xml_path):
+                    (raw / f"sec{e}").write_bytes(_zip_bytes({xp: secret_bytes}))
+                with self.assertRaises(guardrails.GuardrailError) as ctx_os:
+                    self._run_case(setup_os)
+                self.assertEqual(ctx_os.exception.error_code, "SECRET_DETECTED")
+
+        # 2. Normal text ZIP comment: clean passes, comment with secret blocks
+        def setup_cmt_ok(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ok.docx").write_bytes(_zip_bytes({"word/document.xml": b"<t>ok</t>"}, comment=b"benign comment"))
+        self.assertEqual(self._run_case(setup_cmt_ok).staged_count, 1)
+
+        def setup_cmt_sec(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "bad.docx").write_bytes(_zip_bytes({"word/document.xml": b"<t>ok</t>"}, comment=secret_bytes))
+        with self.assertRaises(guardrails.GuardrailError) as ctx_cmt:
+            self._run_case(setup_cmt_sec)
+        self.assertEqual(ctx_cmt.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_cmt.exception))
+
+        # 3. GPT PoC: fake empty EOCD inside comment on .docx / .xlsx / .pptx -> CORRUPT_ZIP
+        for ext, xml_path in (
+            (".docx", "word/document.xml"),
+            (".xlsx", "xl/worksheets/sheet1.xml"),
+            (".pptx", "ppt/slides/slide1.xml"),
+        ):
+            with self.subTest(fake_empty_eocd_comment=ext):
+                blob = _with_comment(_zip_bytes({xml_path: secret_bytes}), fake_empty_eocd)
+                def setup_fe(raw: pathlib.Path, target: pathlib.Path, e=ext, b=blob):
+                    (raw / f"malicious{e}").write_bytes(b)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_fe:
+                    self._run_case(setup_fe)
+                self.assertEqual(ctx_fe.exception.error_code, "CORRUPT_ZIP")
+
+        # 4. Fake low entry count EOCD in comment (2 real files, fake 1-file EOCD) -> CORRUPT_ZIP
+        two_file_zip = _zip_bytes({"a.txt": b"clean", "b.txt": secret_bytes})
+        def setup_low(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "low.zip").write_bytes(_with_comment(two_file_zip, fake_low_count_eocd))
+        with self.assertRaises(guardrails.GuardrailError) as ctx_low:
+            self._run_case(setup_low)
+        self.assertEqual(ctx_low.exception.error_code, "CORRUPT_ZIP")
+
+        # 5. Fake CD offset EOCD in comment -> CORRUPT_ZIP
+        def setup_off(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "off.zip").write_bytes(_with_comment(two_file_zip, fake_offset_eocd))
+        with self.assertRaises(guardrails.GuardrailError) as ctx_off:
+            self._run_case(setup_off)
+        self.assertEqual(ctx_off.exception.error_code, "CORRUPT_ZIP")
+
+        # 6. SFX ZIP + normal comment: .md -> DISGUISED_ARCHIVE; legal .zip extracts cleanly
+        sfx_clean = b"SFX_TEXT_HEADER\n" + _zip_bytes({"hello.md": b"# hi"}, comment=b"sfx note")
+        def setup_sfx_md(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "bundle.md").write_bytes(sfx_clean)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_sm:
+            self._run_case(setup_sfx_md)
+        self.assertEqual(ctx_sm.exception.error_code, "DISGUISED_ARCHIVE")
+
+        def setup_sfx_zip(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "bundle.zip").write_bytes(sfx_clean)
+        self.assertEqual(self._run_case(setup_sfx_zip).staged_count, 1)
+
+        # 7. SFX ZIP + fake EOCD in comment -> CORRUPT_ZIP
+        sfx_spoof = b"SFX_TEXT_HEADER\n" + _with_comment(_zip_bytes({"secret.txt": secret_bytes}), fake_empty_eocd)
+        def setup_sfx_sp(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "spoof_sfx.zip").write_bytes(sfx_spoof)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_ss:
+            self._run_case(setup_sfx_sp)
+        self.assertEqual(ctx_ss.exception.error_code, "CORRUPT_ZIP")
+
+        # 8. Nested ZIP inside .docx carrying fake EOCD comment -> CORRUPT_ZIP
+        spoof_inner = _with_comment(_zip_bytes({"leak.txt": secret_bytes}), fake_empty_eocd)
+        docx_nested_spoof = _zip_bytes({
+            "word/document.xml": b"<t>ok</t>",
+            "word/embeddings/inner.zip": spoof_inner,
+        })
+        def setup_nested_sp(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "nested_spoof.docx").write_bytes(docx_nested_spoof)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_ns:
+            self._run_case(setup_nested_sp)
+        self.assertEqual(ctx_ns.exception.error_code, "CORRUPT_ZIP")
+
+        # 9. Genuine empty ZIP (22 bytes) passes cleanly
+        empty_zip = _zip_bytes({})
+        self.assertEqual(len(empty_zip), 22)
+        def setup_empty(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "empty.zip").write_bytes(empty_zip)
+        self.assertEqual(self._run_case(setup_empty).staged_count, 0)
+
+        # 10. ZIP64 + fake EOCD in comment -> CORRUPT_ZIP (and genuine ZIP64 clean passes)
+        z64_ok = _build_zip64_single_file("note.txt", b"clean")
+        def setup_z64_ok(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ok64.zip").write_bytes(z64_ok)
+        self.assertEqual(self._run_case(setup_z64_ok).staged_count, 1)
+
+        z64_spoof = _build_zip64_single_file("secret.txt", secret_bytes, comment=fake_empty_eocd)
+        def setup_z64_sp(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "spoof64.zip").write_bytes(z64_spoof)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_z64:
+            self._run_case(setup_z64_sp)
+        self.assertEqual(ctx_z64.exception.error_code, "CORRUPT_ZIP")
+
+        # 11. Spliced fake 0-entry EOCD appended without updating original comment_len -> CORRUPT_ZIP
+        def setup_spliced(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "spliced.docx").write_bytes(_zip_bytes({"word/document.xml": secret_bytes}) + fake_empty_eocd)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_spl:
+            self._run_case(setup_spliced)
+        self.assertEqual(ctx_spl.exception.error_code, "CORRUPT_ZIP")
+
+        # 12. Muse PoC: SFX ZIP + >64 KiB trailing padding (70,000 bytes)
+        muse_blob = b"# markdown prefix\n" + _zip_bytes({"secret.txt": secret_bytes}) + b"\n" + b"X" * 70000
+        def setup_muse_md(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "bundle.md").write_bytes(muse_blob)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_mm:
+            self._run_case(setup_muse_md)
+        self.assertEqual(ctx_mm.exception.error_code, "DISGUISED_ARCHIVE")
+
+        def setup_muse_docx(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "bundle.docx").write_bytes(muse_blob)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_md:
+            self._run_case(setup_muse_docx)
+        self.assertEqual(ctx_md.exception.error_code, "CORRUPT_ZIP")
+
+        # 13. GPT explicit 3-layer positive secret detection: tar.gz -> nested.docx -> inner.zip -> secret.txt
+        inner_zip = _zip_bytes({"secret.txt": secret_bytes})
+        nested_docx = _zip_bytes({"word/document.xml": b"<t>safe</t>", "word/embeddings/inner.zip": inner_zip})
+        tar3_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar3_buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("nested.docx")
+            ti.size = len(nested_docx)
+            tf.addfile(ti, io.BytesIO(nested_docx))
+        def setup_3layer(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "deep3.tar.gz").write_bytes(tar3_buf.getvalue())
+        with self.assertRaises(guardrails.GuardrailError) as ctx_3l:
+            self._run_case(setup_3layer)
+        self.assertEqual(ctx_3l.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_3l.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

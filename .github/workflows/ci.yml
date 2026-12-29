@@ -215,3 +215,35 @@ jobs:
       - name: Run deliver.sh end-to-end tests
         shell: bash
         run: bash tests/test_deliver.sh
+
+      - name: Verify pinned real rclone archive SHA-256 and binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          RCLONE_VERSION="$(sed -n 's/^RCLONE_VERSION="\([^"]*\)"$/\1/p' src/pull.sh)"
+          RCLONE_SHA256_AMD64="$(sed -n 's/^RCLONE_SHA256_AMD64="\([^"]*\)"$/\1/p' src/pull.sh)"
+          RCLONE_SHA256_ARM64="$(sed -n 's/^RCLONE_SHA256_ARM64="\([^"]*\)"$/\1/p' src/pull.sh)"
+          case "$(uname -m)" in
+            x86_64|amd64)
+              RCLONE_ARCH="linux-amd64"
+              RCLONE_SHA256="${RCLONE_SHA256_AMD64}"
+              ;;
+            aarch64|arm64)
+              RCLONE_ARCH="linux-arm64"
+              RCLONE_SHA256="${RCLONE_SHA256_ARM64}"
+              ;;
+            *)
+              echo "::error::Unsupported arch $(uname -m)"
+              exit 1
+              ;;
+          esac
+          RCLONE_ZIP="rclone-${RCLONE_VERSION}-${RCLONE_ARCH}.zip"
+          RCLONE_URL="https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/${RCLONE_ZIP}"
+          TMP_RC="${RUNNER_TEMP}/ci-rclone"
+          trap 'rm -rf "${TMP_RC}"' EXIT
+          mkdir -p "${TMP_RC}"
+          curl -fsSL --retry 3 --max-time 60 "${RCLONE_URL}" -o "${TMP_RC}/${RCLONE_ZIP}"
+          echo "${RCLONE_SHA256}  ${TMP_RC}/${RCLONE_ZIP}" | sha256sum -c -
+          unzip -q -o "${TMP_RC}/${RCLONE_ZIP}" -d "${TMP_RC}"
+          "${TMP_RC}/rclone-${RCLONE_VERSION}-${RCLONE_ARCH}/rclone" version | sed -n '1p'
+          echo "[PASS] Real rclone ${RCLONE_VERSION} (${RCLONE_ARCH}) SHA-256 verified and executable."

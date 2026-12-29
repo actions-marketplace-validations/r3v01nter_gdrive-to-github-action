@@ -61,6 +61,9 @@ AGENT_CONFIG_DIRS = frozenset({
     ".junie",
     ".kiro",
     ".amazonq",
+    ".opencode",
+    ".agent",
+    ".agents",
 })
 
 AGENT_CONFIG_FILES = frozenset({
@@ -76,6 +79,8 @@ AGENT_CONFIG_FILES = frozenset({
     ".clinerules",
     ".roorules",
     ".aider.conf.yml",
+    "opencode.json",
+    "opencode.jsonc",
 })
 
 WINDOWS_RESERVED_NAMES = frozenset({
@@ -396,10 +401,11 @@ def detect_text_encoding(head: bytes) -> Optional[str]:
         if be_zero_high > n_chars * 0.6:
             return "utf-32-be"
 
-    if len(head) >= 4 and len(head) % 2 == 0:
-        even_zero = sum(1 for i in range(0, len(head), 2) if head[i] == 0)
-        odd_zero = sum(1 for i in range(1, len(head), 2) if head[i] == 0)
-        half = len(head) / 2
+    if len(head) >= 4:
+        aligned16 = head[: (len(head) // 2) * 2]
+        even_zero = sum(1 for i in range(0, len(aligned16), 2) if aligned16[i] == 0)
+        odd_zero = sum(1 for i in range(1, len(aligned16), 2) if aligned16[i] == 0)
+        half = len(aligned16) / 2
         if odd_zero > half * 0.6 and even_zero < half * 0.1:
             return "utf-16-le"
         if even_zero > half * 0.6 and odd_zero < half * 0.1:
@@ -762,11 +768,61 @@ def _pick_error_code(codes: Set[str]) -> str:
     return "GUARDRAIL_BLOCKED"
 
 
+def _check_target_ancestors(repo_root: Path, target_root: Path, show_names: bool) -> None:
+    """Walk target_root's ancestor segments under repo_root via os.scandir (O(depth))."""
+    repo_res = repo_root.resolve()
+    target_abs = Path(os.path.normpath(os.path.abspath(target_root)))
+    rel: Optional[Path] = None
+    for candidate_base in (
+        Path(os.path.normpath(os.path.abspath(repo_root))),
+        Path(os.path.normpath(os.path.abspath(repo_res))),
+    ):
+        try:
+            rel = target_abs.relative_to(candidate_base)
+            break
+        except ValueError:
+            continue
+    if rel is None or rel == Path("."):
+        return
+
+    cur = repo_res
+    for idx, segment in enumerate(rel.parts):
+        if not cur.exists() or not cur.is_dir():
+            break
+        is_last = idx == len(rel.parts) - 1
+        seg_lower = segment.lower()
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    if entry.name.lower() != seg_lower:
+                        continue
+                    rel_so_far = (cur / segment).relative_to(repo_res).as_posix()
+                    existing_rel = (cur / entry.name).relative_to(repo_res).as_posix()
+                    rel_disp = _format_display_path(rel_so_far, show_names)
+                    ex_disp = _format_display_path(existing_rel, show_names)
+                    if entry.name != segment:
+                        raise GuardrailError(
+                            f"[CASE_COLLISION_WITH_REPO] target_subdir segment {rel_disp} conflicts with existing {ex_disp}",
+                            error_code="CASE_COLLISION",
+                        )
+                    if not entry.is_dir(follow_symlinks=True):
+                        kind = "target directory" if is_last else "parent directory"
+                        raise GuardrailError(
+                            f"[PATH_COLLISION] {kind} {rel_disp} conflicts with existing file {ex_disp}",
+                            error_code="PATH_COLLISION",
+                        )
+                    break
+        except FileNotFoundError:
+            break
+        cur = cur / segment
+
+
 def run_guardrails(
     raw_dir: Path,
     stage_dir: Path,
     target_root: Path,
     *,
+    repo_root: Optional[Path] = None,
     unzip_archives: bool = True,
     debug_listing: bool = False,
     skip_nested_zips: bool = False,
@@ -784,6 +840,9 @@ def run_guardrails(
     phase_start = time.monotonic()
     show_names = bool(is_private_repo or debug_listing)
     exempt_set = {h.strip().lower() for h in (exempt_gh_sha256 or set()) if h.strip()}
+
+    if repo_root is not None:
+        _check_target_ancestors(repo_root, target_root, show_names)
 
     if not raw_dir.exists():
         raise GuardrailError(
@@ -1097,6 +1156,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     clean_subdir = os.environ.get("CLEAN_SUBDIR", "").strip()
+    repo_root = Path(".").resolve() if (args.target_root is None and clean_subdir) else None
     target_root = args.target_root if args.target_root is not None else (Path(".") / clean_subdir if clean_subdir else Path("."))
 
     output_env = os.environ.get("GITHUB_OUTPUT", "").strip()
@@ -1142,6 +1202,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             raw_dir=raw_dir,
             stage_dir=stage_dir,
             target_root=target_root,
+            repo_root=repo_root,
             unzip_archives=unzip_archives,
             debug_listing=debug_listing,
             skip_nested_zips=skip_nested_zips,

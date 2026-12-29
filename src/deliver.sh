@@ -198,6 +198,7 @@ TARGET_BRANCH="${TARGET_BRANCH:-}"
 PR_BRANCH="${PR_BRANCH:-}"
 STAGED_COUNT="${STAGED_COUNT:-0}"
 STAGED_BYTES="${STAGED_BYTES:-0}"
+ALLOW_AGENT_CONFIG_FILES="${ALLOW_AGENT_CONFIG_FILES:-false}"
 IS_PRIVATE_REPO="${IS_PRIVATE_REPO:-false}"
 
 if [ ! -d "${STAGE_DIR}" ]; then
@@ -249,12 +250,26 @@ else
   TARGET_DIR="./${CLEAN_SUBDIR}"
 fi
 
-REPO_REAL="$(realpath .)"
-mkdir -p "${TARGET_DIR}"
-TARGET_REAL="$(realpath "${TARGET_DIR}")"
+# Resolve realpath BEFORE mkdir -p so even dangling symlinks pointing into protected dirs fail before directory creation.
+REPO_REAL="$(python3 -c 'import os; print(os.path.realpath("."))')"
+TARGET_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${TARGET_DIR}")"
 if [ "${TARGET_REAL}" != "${REPO_REAL}" ] && [[ "${TARGET_REAL}" != "${REPO_REAL}/"* ]]; then
   fail_with "INVALID_INPUT" "Target directory escapes repository root."
 fi
+if [ "${TARGET_REAL}" != "${REPO_REAL}" ]; then
+  TARGET_REL="$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, "/"))' "${TARGET_REAL}" "${REPO_REAL}")"
+  TARGET_REL_LOWER="$(printf '%s' "${TARGET_REL}" | tr '[:upper:]' '[:lower:]')"
+  if printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv)(/|$)'; then
+    fail_with "PROTECTED_PATH_BLOCKED" "Target directory resolves into protected directory via symlink: ${TARGET_REL}"
+  fi
+  if printf '%s' "${TARGET_REL_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq|\.opencode|\.agent|\.agents)(/|$)'; then
+    if [ "${ALLOW_AGENT_CONFIG_FILES}" != "true" ]; then
+      fail_with "AGENT_CONFIG_BLOCKED" "Target directory resolves into AI agent config directory when allow_agent_config_files=false: ${TARGET_REL}"
+    fi
+    echo "::warning::allow_agent_config_files=true — target directory resolves into AI agent config directory: ${TARGET_REL}"
+  fi
+fi
+mkdir -p "${TARGET_DIR}"
 
 PUSH_START="$(date +%s)"
 DELETE_COUNT=0

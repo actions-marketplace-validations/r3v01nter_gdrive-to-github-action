@@ -178,6 +178,11 @@ class GuardrailsTestSuite(unittest.TestCase):
             ".junie/guidelines.md",
             ".kiro/settings.json",
             ".amazonq/rules/a.md",
+            ".opencode/config.json",
+            ".agent/rules.md",
+            ".agents/skills/a.md",
+            "opencode.json",
+            "sub/opencode.jsonc",
             "CLAUDE.md",
             "CLAUDE.local.md",
             "sub/AGENTS.md",
@@ -254,6 +259,43 @@ class GuardrailsTestSuite(unittest.TestCase):
         with self.assertRaisesRegex(guardrails.GuardrailError, "DIR_CASE_COLLISION_WITH_REPO") as ctx2:
             self._run_case(setup_repo_dir)
         self.assertEqual(ctx2.exception.error_code, "CASE_COLLISION")
+
+        # Ancestor directory case collision on target_subdir itself (e.g. repo has Docs/, target_subdir is docs/inbox).
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            repo_root = td_path / "repo"
+            raw_dir.mkdir()
+            (repo_root / "Docs").mkdir(parents=True)
+            (raw_dir / "note.md").write_text("ok", encoding="utf-8")
+            with self.assertRaisesRegex(guardrails.GuardrailError, "CASE_COLLISION_WITH_REPO") as ctx3:
+                guardrails.run_guardrails(
+                    raw_dir,
+                    stage_dir,
+                    repo_root / "docs" / "inbox",
+                    repo_root=repo_root,
+                )
+            self.assertEqual(ctx3.exception.error_code, "CASE_COLLISION")
+
+        # Regular file blocking target_subdir ancestor directory -> PATH_COLLISION.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            repo_root = td_path / "repo"
+            raw_dir.mkdir()
+            repo_root.mkdir()
+            (repo_root / "docs").write_text("i am a file", encoding="utf-8")
+            (raw_dir / "note.md").write_text("ok", encoding="utf-8")
+            with self.assertRaisesRegex(guardrails.GuardrailError, "PATH_COLLISION") as ctx4:
+                guardrails.run_guardrails(
+                    raw_dir,
+                    stage_dir,
+                    repo_root / "docs" / "inbox",
+                    repo_root=repo_root,
+                )
+            self.assertEqual(ctx4.exception.error_code, "PATH_COLLISION")
 
     def test_zip_symlink_blocked(self):
         def setup(raw: pathlib.Path, target: pathlib.Path):
@@ -561,6 +603,20 @@ class GuardrailsTestSuite(unittest.TestCase):
         raw_u32_be = ("token=" + FAKE_GH).encode("utf-32-be")[4:]
         self.assertEqual(guardrails.detect_text_encoding(raw_u32_le), "utf-32-le")
         self.assertEqual(guardrails.detect_text_encoding(raw_u32_be), "utf-32-be")
+
+        # Odd-length BOM-less UTF-16 LE/BE (e.g. trailing 1 byte) MUST still be detected and scanned.
+        odd_u16_le = ("token=" + FAKE_GH).encode("utf-16-le")[2:] + b"!"
+        odd_u16_be = ("token=" + FAKE_GH).encode("utf-16-be")[2:] + b"!"
+        self.assertEqual(len(odd_u16_le) % 2, 1)
+        self.assertEqual(guardrails.detect_text_encoding(odd_u16_le), "utf-16-le")
+        self.assertEqual(guardrails.detect_text_encoding(odd_u16_be), "utf-16-be")
+        for label, payload in (("odd_u16_le", odd_u16_le), ("odd_u16_be", odd_u16_be)):
+            with self.subTest(odd_utf16=label):
+                def setup_odd(raw: pathlib.Path, target: pathlib.Path, b=payload):
+                    (raw / "odd.txt").write_bytes(b)
+
+                with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:GITHUB_TOKEN"):
+                    self._run_case(setup_odd)
 
         def setup_cross_chunk(raw: pathlib.Path, target: pathlib.Path):
             padding = "p" * (1024 * 1024 - 9) + " "

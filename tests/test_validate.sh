@@ -102,6 +102,24 @@ assert_fail "target-subdir-agent-dir-blocked" "AI agent config directory" "AGENT
   INPUT_TARGET_SUBDIR=".cursor/rules" RAW_ALLOW_AGENT_CONFIG_FILES="false"
 assert_fail "target-subdir-nested-continue-blocked" "AI agent config directory" "AGENT_CONFIG_BLOCKED" \
   INPUT_TARGET_SUBDIR="docs/.continue" RAW_ALLOW_AGENT_CONFIG_FILES="false"
+assert_fail "target-subdir-opencode-blocked" "AI agent config directory" "AGENT_CONFIG_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".opencode/plugins" RAW_ALLOW_AGENT_CONFIG_FILES="false"
+assert_fail "target-subdir-agent-blocked" "AI agent config directory" "AGENT_CONFIG_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".agent/workflows" RAW_ALLOW_AGENT_CONFIG_FILES="false"
+assert_fail "target-subdir-agents-blocked" "AI agent config directory" "AGENT_CONFIG_BLOCKED" \
+  INPUT_TARGET_SUBDIR=".agents/skills" RAW_ALLOW_AGENT_CONFIG_FILES="false"
+assert_fail "target-subdir-win-colon" "not Windows-safe" "WINDOWS_UNSAFE_FILENAME" \
+  INPUT_TARGET_SUBDIR="docs/a:b"
+assert_fail "target-subdir-win-question" "not Windows-safe" "WINDOWS_UNSAFE_FILENAME" \
+  INPUT_TARGET_SUBDIR="docs/what?"
+assert_fail "target-subdir-win-reserved" "not Windows-safe" "WINDOWS_UNSAFE_FILENAME" \
+  INPUT_TARGET_SUBDIR="docs/CON/notes"
+assert_fail "target-subdir-win-reserved-ext" "not Windows-safe" "WINDOWS_UNSAFE_FILENAME" \
+  INPUT_TARGET_SUBDIR="docs/nul.txt"
+assert_fail "target-subdir-win-trailing-dot" "not Windows-safe" "WINDOWS_UNSAFE_FILENAME" \
+  INPUT_TARGET_SUBDIR="docs/dir./notes"
+assert_fail "target-subdir-win-trailing-space" "not Windows-safe" "WINDOWS_UNSAFE_FILENAME" \
+  INPUT_TARGET_SUBDIR="docs/dir /notes"
 AGENT_DIR_WARN="$(run_validate INPUT_TARGET_SUBDIR=".cursor/rules" RAW_ALLOW_AGENT_CONFIG_FILES="true" 2>&1)"
 if ! printf '%s' "${AGENT_DIR_WARN}" | grep -q '::warning::allow_agent_config_files=true'; then
   echo "::error::[FAIL] target-subdir-agent-dir-opt-in missing warning: ${AGENT_DIR_WARN}"

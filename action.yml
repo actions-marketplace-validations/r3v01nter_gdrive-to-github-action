@@ -183,6 +183,7 @@ runs:
         PR_BRANCH: ${{ steps.validate.outputs.pr_branch }}
         UNZIP_ARCHIVES: ${{ steps.validate.outputs.unzip_archives }}
         EXPORT_GOOGLE_DOCS: ${{ steps.validate.outputs.export_google_docs }}
+        ALLOW_AGENT_CONFIG_FILES: ${{ steps.validate.outputs.allow_agent_config_files }}
         GOOGLE_DOCS_EXPORT_FORMATS: ${{ steps.validate.outputs.google_docs_export_formats }}
         DEBUG_LISTING: ${{ steps.validate.outputs.debug_listing }}
         MIRROR_DELETE: ${{ steps.validate.outputs.mirror_delete }}

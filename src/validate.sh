@@ -197,7 +197,31 @@ else
   if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.git|\.github|\.vscode|\.devcontainer|\.idea|\.husky|\.githooks|\.direnv)(/|$)'; then
     fail_with "PROTECTED_PATH_BLOCKED" "target_subdir cannot point into protected directory: ${CLEAN_SUBDIR}"
   fi
-  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq)(/|$)'; then
+  if ! python3 - "${CLEAN_SUBDIR}" << 'PYWIN'
+import sys
+
+reserved = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+forbidden = set('<>:"|?*')
+for part in sys.argv[1].split("/"):
+    if any(ord(ch) < 0x20 or ch in forbidden for ch in part):
+        sys.stderr.write(f"segment contains forbidden Windows/control character: {part!r}\n")
+        sys.exit(1)
+    if part.endswith(" ") or part.endswith("."):
+        sys.stderr.write(f"segment ends with trailing space or dot: {part!r}\n")
+        sys.exit(1)
+    stem = part.split(".", 1)[0].rstrip(" ").upper()
+    if stem in reserved:
+        sys.stderr.write(f"segment uses reserved Windows device name ({stem}): {part!r}\n")
+        sys.exit(1)
+PYWIN
+  then
+    fail_with "WINDOWS_UNSAFE_FILENAME" "target_subdir is not Windows-safe: ${CLEAN_SUBDIR}"
+  fi
+  if printf '%s' "${CLEAN_SUBDIR_LOWER}" | grep -Eq '(^|/)(\.cursor|\.claude|\.gemini|\.windsurf|\.cline|\.roo|\.codex|\.continue|\.junie|\.kiro|\.amazonq|\.opencode|\.agent|\.agents)(/|$)'; then
     if [ "${ALLOW_AGENT_CONFIG_FILES}" != "true" ]; then
       fail_with "AGENT_CONFIG_BLOCKED" "target_subdir cannot point into AI agent config directory when allow_agent_config_files=false: ${CLEAN_SUBDIR}"
     fi

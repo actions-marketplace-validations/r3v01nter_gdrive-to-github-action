@@ -861,4 +861,45 @@ if [ -e "$(cat "${AUTH_ASKPATH}")" ]; then
 fi
 echo "[PASS] https-github-token-ephemeral-askpass-no-leak"
 
+# --- 10. Symlink target re-validation before mkdir -p (dangling .github + .cursor) ---
+CASE_SYM="$(setup_repo symlink)"
+ln -s "../.github/dangling_dir" "${CASE_SYM}/work/inbox/sym_gh"
+ln -s "../.cursor/rules" "${CASE_SYM}/work/inbox/sym_agent"
+printf 'safe\n' > "${CASE_SYM}/stage/safe.md"
+
+OUT_SYM1="${CASE_SYM}/out_sym1.txt"
+: > "${OUT_SYM1}"
+if (
+  cd "${CASE_SYM}/work"
+  env STAGE_DIR="${CASE_SYM}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/sym_gh" \
+    PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_SYM1}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] dangling symlink into .github should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_SYM1}" error_code)" = "PROTECTED_PATH_BLOCKED" ]
+if [ -e "${CASE_SYM}/work/.github/dangling_dir" ]; then
+  echo "::error::[FAIL] deliver.sh created directory inside .github via dangling symlink before failing"
+  exit 1
+fi
+
+OUT_SYM2="${CASE_SYM}/out_sym2.txt"
+: > "${OUT_SYM2}"
+if (
+  cd "${CASE_SYM}/work"
+  env STAGE_DIR="${CASE_SYM}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/sym_agent" \
+    ALLOW_AGENT_CONFIG_FILES=false PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_SYM2}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] symlink into .cursor should fail closed when allow_agent_config_files=false"
+  exit 1
+fi
+[ "$(get_out "${OUT_SYM2}" error_code)" = "AGENT_CONFIG_BLOCKED" ]
+if [ -e "${CASE_SYM}/work/.cursor/rules" ]; then
+  echo "::error::[FAIL] deliver.sh created directory inside .cursor via dangling symlink before failing"
+  exit 1
+fi
+echo "[PASS] symlink-target-revalidation-before-mkdir"
+
 echo "All deliver.sh end-to-end tests passed."

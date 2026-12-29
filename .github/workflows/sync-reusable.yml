@@ -157,7 +157,7 @@ jobs:
       # Pinned to the frozen v1.1.0 runtime commit (action.yml and src/ are byte-for-byte identical to v1.1.0).
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@0d583b774e89977125bbbc5ab8ceff440d905a46 # v1.1.0
+        uses: r3v01nter/gdrive-to-github-action@84ba12afe8678181d9d8dbf52653988835925939 # v1.1.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
@@ -210,7 +210,7 @@ jobs:
       # Pinned to the frozen v1.1.0 runtime commit (action.yml and src/ are byte-for-byte identical to v1.1.0).
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@0d583b774e89977125bbbc5ab8ceff440d905a46 # v1.1.0
+        uses: r3v01nter/gdrive-to-github-action@84ba12afe8678181d9d8dbf52653988835925939 # v1.1.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

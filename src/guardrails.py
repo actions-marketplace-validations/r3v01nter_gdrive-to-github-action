@@ -1098,7 +1098,7 @@ def run_guardrails(
                         file_sha256 = sha256_file(fp)
                     if file_sha256 in exempt_set:
                         print(
-                            f"[INFO] Skipped caller-allowlisted synthetic GITHUB_TOKEN fixture (exact SHA256 match): {rel_disp}"
+                            f"::warning::Allowlist exemption applied (exempt_github_token_sha256 exact SHA256 match): {rel_disp}"
                         )
                         continue
                 violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")

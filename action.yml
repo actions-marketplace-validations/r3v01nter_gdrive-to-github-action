@@ -62,7 +62,7 @@ inputs:
     required: false
     default: "false"
   confirm_mirror_delete:
-    description: "Only when mirror_delete=true: empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_16>'."
+    description: "Only when mirror_delete=true: empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_64>'."
     required: false
     default: ""
   max_age:
@@ -104,7 +104,7 @@ outputs:
     description: "Planned deletion count when mirror_delete=true."
     value: ${{ steps.deliver.outputs.planned_deletions }}
   delete_snapshot_token:
-    description: "Two-phase deletion snapshot token (DELETE:<count>:<sha256_16>) when mirror_delete=true."
+    description: "Two-phase full-state deletion snapshot token (DELETE:<count>:<sha256_64>) when mirror_delete=true."
     value: ${{ steps.deliver.outputs.delete_snapshot_token }}
   error_code:
     description: "Machine-readable error code when a step fails closed (empty string on success)."

@@ -64,7 +64,7 @@ on:
         type: boolean
         default: false
       confirm_mirror_delete:
-        description: "Only when mirror_delete=true: empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_16>'."
+        description: "Only when mirror_delete=true: empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_64>'."
         required: false
         type: string
         default: ""
@@ -89,47 +89,47 @@ on:
     outputs:
       has_changes:
         description: "'true' if a commit was created and pushed, otherwise 'false'."
-        value: ${{ jobs.sync.outputs.has_changes }}
+        value: ${{ jobs.sync_direct.outputs.has_changes || jobs.sync_pr.outputs.has_changes }}
       delivered_branch:
         description: "Branch name that received the commit (when has_changes='true') or matched PR branch."
-        value: ${{ jobs.sync.outputs.delivered_branch }}
+        value: ${{ jobs.sync_direct.outputs.delivered_branch || jobs.sync_pr.outputs.delivered_branch }}
       commit_sha:
         description: "Short SHA of the delivered commit (when has_changes='true') or matching PR commit."
-        value: ${{ jobs.sync.outputs.commit_sha }}
+        value: ${{ jobs.sync_direct.outputs.commit_sha || jobs.sync_pr.outputs.commit_sha }}
       pr_url:
         description: "URL of the opened, updated, or reused Pull Request (when push_mode='pr' and pr_ready='true')."
-        value: ${{ jobs.sync.outputs.pr_url }}
+        value: ${{ jobs.sync_direct.outputs.pr_url || jobs.sync_pr.outputs.pr_url }}
       staged_count:
         description: "Number of staged files that passed guardrails."
-        value: ${{ jobs.sync.outputs.staged_count }}
+        value: ${{ jobs.sync_direct.outputs.staged_count || jobs.sync_pr.outputs.staged_count }}
       staged_bytes:
         description: "Total size in bytes of staged files that passed guardrails."
-        value: ${{ jobs.sync.outputs.staged_bytes }}
+        value: ${{ jobs.sync_direct.outputs.staged_bytes || jobs.sync_pr.outputs.staged_bytes }}
       ignored_count:
         description: "Number of staged files skipped by .gitignore during git add."
-        value: ${{ jobs.sync.outputs.ignored_count }}
+        value: ${{ jobs.sync_direct.outputs.ignored_count || jobs.sync_pr.outputs.ignored_count }}
       planned_deletions:
         description: "Planned deletion count when mirror_delete=true."
-        value: ${{ jobs.sync.outputs.planned_deletions }}
+        value: ${{ jobs.sync_direct.outputs.planned_deletions || jobs.sync_pr.outputs.planned_deletions }}
       delete_snapshot_token:
-        description: "Two-phase deletion snapshot token (DELETE:<count>:<sha256_16>) when mirror_delete=true."
-        value: ${{ jobs.sync.outputs.delete_snapshot_token }}
+        description: "Two-phase full-state deletion snapshot token (DELETE:<count>:<sha256_64>) when mirror_delete=true."
+        value: ${{ jobs.sync_direct.outputs.delete_snapshot_token || jobs.sync_pr.outputs.delete_snapshot_token }}
       error_code:
         description: "Machine-readable error code when a step fails closed (empty string on success)."
-        value: ${{ jobs.sync.outputs.error_code }}
+        value: ${{ jobs.sync_direct.outputs.error_code || jobs.sync_pr.outputs.error_code }}
 
-permissions:
-  contents: write
-  pull-requests: write
-
+# No top-level permissions: each job declares its own least-privilege scope so direct runs never hold pull-requests: write.
 concurrency:
   group: gdrive-sync-${{ github.repository }}-${{ inputs.target_branch || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  sync:
+  sync_direct:
+    if: ${{ inputs.push_mode != 'pr' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: write
     env:
       VAR_TARGET_SUBDIR: ${{ vars.TARGET_SUBDIR }}
     outputs:
@@ -154,11 +154,63 @@ jobs:
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
       # so invoke this repository's root composite Action directly.
-      # Pinned to the frozen v1.0.0 runtime commit (action.yml and src/ are byte-for-byte identical
-      # to tag v1.0.0) for an end-to-end immutable supply chain.
+      # Pre-v1.1.0: tracks @main during hardening; pin to the frozen 40-char commit SHA before tagging v1.1.0.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@5d81eb04f8e03d52068736690ff0763a815be747 # v1.0.0
+        uses: r3v01nter/gdrive-to-github-action@main
+        with:
+          gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+          target_subdir: ${{ inputs.target_subdir }}
+          target_branch: ${{ inputs.target_branch }}
+          pr_branch: ${{ inputs.pr_branch }}
+          unzip_archives: ${{ inputs.unzip_archives }}
+          export_google_docs: ${{ inputs.export_google_docs }}
+          google_docs_export_formats: ${{ inputs.google_docs_export_formats }}
+          push_mode: ${{ inputs.push_mode }}
+          commit_message: ${{ inputs.commit_message }}
+          debug_listing: ${{ inputs.debug_listing }}
+          skip_nested_zips: ${{ inputs.skip_nested_zips }}
+          allow_agent_config_files: ${{ inputs.allow_agent_config_files }}
+          mirror_delete: ${{ inputs.mirror_delete }}
+          confirm_mirror_delete: ${{ inputs.confirm_mirror_delete }}
+          max_age: ${{ inputs.max_age }}
+          exempt_github_token_sha256: ${{ inputs.exempt_github_token_sha256 }}
+          github_token: ${{ secrets.GH_TOKEN || github.token }}
+
+  sync_pr:
+    if: ${{ inputs.push_mode == 'pr' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      VAR_TARGET_SUBDIR: ${{ vars.TARGET_SUBDIR }}
+    outputs:
+      has_changes: ${{ steps.sync_action.outputs.has_changes }}
+      delivered_branch: ${{ steps.sync_action.outputs.delivered_branch }}
+      commit_sha: ${{ steps.sync_action.outputs.commit_sha }}
+      pr_url: ${{ steps.sync_action.outputs.pr_url }}
+      staged_count: ${{ steps.sync_action.outputs.staged_count }}
+      staged_bytes: ${{ steps.sync_action.outputs.staged_bytes }}
+      ignored_count: ${{ steps.sync_action.outputs.ignored_count }}
+      planned_deletions: ${{ steps.sync_action.outputs.planned_deletions }}
+      delete_snapshot_token: ${{ steps.sync_action.outputs.delete_snapshot_token }}
+      error_code: ${{ steps.sync_action.outputs.error_code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 10
+          persist-credentials: false
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      # Pre-v1.1.0: tracks @main during hardening; pin to the frozen 40-char commit SHA before tagging v1.1.0.
+      - name: Sync Google Drive folder
+        id: sync_action
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

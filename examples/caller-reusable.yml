@@ -26,7 +26,7 @@ on:
         default: false
         type: boolean
       confirm_mirror_delete:
-        description: "Leave empty/PREVIEW first, then pass DELETE:<count>:<sha256_16>"
+        description: "Leave empty/PREVIEW first, then pass DELETE:<count>:<sha256_64>"
         required: false
         default: ""
         type: string

@@ -842,13 +842,16 @@ class GuardrailsTestSuite(unittest.TestCase):
         def setup_tampered(raw: pathlib.Path, target: pathlib.Path):
             (raw / "fixture.py").write_bytes(fixture_bytes + b" ")
 
+        buf = io.StringIO()
         with mock.patch.object(
             pathlib.Path,
             "read_bytes",
             side_effect=AssertionError("read_bytes must not be used for SHA-256 hashing"),
-        ):
+        ), contextlib.redirect_stdout(buf):
             res = self._run_case(setup_exact, exempt_gh_sha256={fixture_sha})
         self.assertEqual(res.staged_count, 1)
+        self.assertIn("::warning::Allowlist exemption applied", buf.getvalue())
+        self.assertIn("exempt_github_token_sha256 exact SHA256 match", buf.getvalue())
 
         with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:GITHUB_TOKEN"):
             self._run_case(setup_tampered, exempt_gh_sha256={fixture_sha})

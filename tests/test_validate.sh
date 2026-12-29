@@ -82,11 +82,14 @@ run_validate RAW_MIRROR_DELETE="true" RAW_CONFIRM_MIRROR_DELETE="PREVIEW" >/dev/
 grep -q '^mirror_delete_mode=PREVIEW$' "${TMP_DIR}/out.txt"
 echo "[PASS] mirror-delete-preview-mode"
 
-run_validate RAW_MIRROR_DELETE="true" RAW_CONFIRM_MIRROR_DELETE="DELETE:3:0123456789abcdef" >/dev/null
+run_validate RAW_MIRROR_DELETE="true" RAW_CONFIRM_MIRROR_DELETE="DELETE:3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" >/dev/null
 grep -q '^mirror_delete_mode=EXECUTE$' "${TMP_DIR}/out.txt"
 grep -q '^expected_delete_count=3$' "${TMP_DIR}/out.txt"
-grep -q '^expected_delete_hash=0123456789abcdef$' "${TMP_DIR}/out.txt"
+grep -q '^expected_delete_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$' "${TMP_DIR}/out.txt"
 echo "[PASS] mirror-delete-execute-mode"
+
+assert_fail "legacy-16-hex-confirm-token-rejected" "Invalid confirm_mirror_delete" "INVALID_INPUT" \
+  RAW_MIRROR_DELETE="true" RAW_CONFIRM_MIRROR_DELETE="DELETE:3:0123456789abcdef"
 
 assert_fail "invalid-confirm-token" "Invalid confirm_mirror_delete" "INVALID_INPUT" \
   RAW_MIRROR_DELETE="true" RAW_CONFIRM_MIRROR_DELETE="YES"

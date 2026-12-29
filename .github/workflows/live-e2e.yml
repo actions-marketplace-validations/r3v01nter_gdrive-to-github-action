@@ -1,0 +1,257 @@
+name: Live E2E (Manual Sandbox)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "End-to-end delivery mode to verify on an isolated sandbox branch"
+        required: false
+        default: "pr"
+        type: choice
+        options:
+          - pr
+          - direct
+
+jobs:
+  check-secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Check sandbox E2E secrets
+        id: check
+        env:
+          HAS_SA: ${{ secrets.E2E_GDRIVE_SA_JSON != '' }}
+          HAS_FOLDER: ${{ secrets.E2E_GDRIVE_FOLDER_ID != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_SA}" = "true" ] && [ "${HAS_FOLDER}" = "true" ]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            echo "[INFO] Sandbox E2E secrets detected; proceeding on isolated branch."
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::Live E2E skipped: configure repository secrets E2E_GDRIVE_SA_JSON and E2E_GDRIVE_FOLDER_ID to run."
+            {
+              echo "### Live E2E — Not Configured"
+              echo ""
+              echo "To run this manual sandbox test, configure dedicated read-only secrets:"
+              echo "- \`E2E_GDRIVE_SA_JSON\`: Service Account JSON key (\`drive.readonly\` on a test folder only)"
+              echo "- \`E2E_GDRIVE_FOLDER_ID\`: Dedicated non-sensitive Google Drive test folder ID"
+              echo ""
+              echo "No branch or Pull Request was created."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+  e2e-direct:
+    needs: check-secrets
+    if: ${{ needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'direct' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Create isolated sandbox branch
+        env:
+          GIT_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git checkout -b "${SANDBOX_BRANCH}"
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "${ASKPASS}"' EXIT
+          (
+            umask 077
+            cat > "${ASKPASS}" << 'EOF'
+          #!/usr/bin/env bash
+          case "${1:-}" in
+            *Username*|*username*) printf '%s\n' "x-access-token" ;;
+            *Password*|*password*) printf '%s\n' "${GDRIVE_E2E_TOKEN:-}" ;;
+            *) printf '\n' ;;
+          esac
+          EOF
+            chmod 700 "${ASKPASS}"
+          )
+          env GIT_ASKPASS="${ASKPASS}" GIT_TERMINAL_PROMPT=0 GDRIVE_E2E_TOKEN="${GIT_AUTH_TOKEN}" \
+            git -c "credential.helper=" push -q origin "HEAD:refs/heads/${SANDBOX_BRANCH}"
+
+      - name: Run root Action in direct mode
+        id: sync
+        uses: ./
+        with:
+          gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          target_subdir: "e2e/sandbox"
+          target_branch: ${{ env.SANDBOX_BRANCH }}
+          unzip_archives: "true"
+          export_google_docs: "true"
+          push_mode: "direct"
+          debug_listing: "false"
+          mirror_delete: "false"
+          github_token: ${{ github.token }}
+
+      - name: Write E2E summary
+        if: always()
+        env:
+          OUTCOME: ${{ steps.sync.outcome }}
+          HAS_CHANGES: ${{ steps.sync.outputs.has_changes }}
+          STAGED_COUNT: ${{ steps.sync.outputs.staged_count }}
+          STAGED_BYTES: ${{ steps.sync.outputs.staged_bytes }}
+          IGNORED_COUNT: ${{ steps.sync.outputs.ignored_count }}
+          COMMIT_SHA: ${{ steps.sync.outputs.commit_sha }}
+          ERROR_CODE: ${{ steps.sync.outputs.error_code }}
+        run: |
+          {
+            echo "### Live E2E Result (direct)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Sandbox branch | \`${SANDBOX_BRANCH}\` |"
+            echo "| Outcome | \`${OUTCOME}\` |"
+            echo "| \`has_changes\` | \`${HAS_CHANGES}\` |"
+            echo "| \`staged_count\` | \`${STAGED_COUNT}\` |"
+            echo "| \`staged_bytes\` | \`${STAGED_BYTES}\` |"
+            echo "| \`ignored_count\` | \`${IGNORED_COUNT}\` |"
+            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
+            echo "| \`error_code\` | \`${ERROR_CODE}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Clean up sandbox branch
+        if: always()
+        run: |
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${SANDBOX_BRANCH}" >/dev/null 2>&1 || true
+
+  e2e-pr:
+    needs: check-secrets
+    if: ${{ needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'pr' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}
+      PR_BRANCH: e2e/pr-${{ github.run_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Create isolated sandbox base branch
+        env:
+          GIT_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git checkout -b "${SANDBOX_BRANCH}"
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "${ASKPASS}"' EXIT
+          (
+            umask 077
+            cat > "${ASKPASS}" << 'EOF'
+          #!/usr/bin/env bash
+          case "${1:-}" in
+            *Username*|*username*) printf '%s\n' "x-access-token" ;;
+            *Password*|*password*) printf '%s\n' "${GDRIVE_E2E_TOKEN:-}" ;;
+            *) printf '\n' ;;
+          esac
+          EOF
+            chmod 700 "${ASKPASS}"
+          )
+          env GIT_ASKPASS="${ASKPASS}" GIT_TERMINAL_PROMPT=0 GDRIVE_E2E_TOKEN="${GIT_AUTH_TOKEN}" \
+            git -c "credential.helper=" push -q origin "HEAD:refs/heads/${SANDBOX_BRANCH}"
+
+      - name: Run 1 — pull, extract, scan, push PR branch, and open PR
+        id: run1
+        uses: ./
+        with:
+          gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          target_subdir: "e2e/sandbox"
+          target_branch: ${{ env.SANDBOX_BRANCH }}
+          pr_branch: ${{ env.PR_BRANCH }}
+          unzip_archives: "true"
+          export_google_docs: "true"
+          push_mode: "pr"
+          debug_listing: "false"
+          mirror_delete: "false"
+          github_token: ${{ github.token }}
+
+      - name: Reset checkout to sandbox base branch for idempotency check
+        run: |
+          set -euo pipefail
+          git checkout -q -f "${SANDBOX_BRANCH}"
+          git clean -fd e2e/sandbox
+
+      - name: Run 2 — verify idempotent PR reuse (no duplicate push or PR)
+        id: run2
+        uses: ./
+        with:
+          gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          target_subdir: "e2e/sandbox"
+          target_branch: ${{ env.SANDBOX_BRANCH }}
+          pr_branch: ${{ env.PR_BRANCH }}
+          unzip_archives: "true"
+          export_google_docs: "true"
+          push_mode: "pr"
+          debug_listing: "false"
+          mirror_delete: "false"
+          github_token: ${{ github.token }}
+
+      - name: Assert idempotency and write E2E summary
+        if: always()
+        env:
+          R1_OUTCOME: ${{ steps.run1.outcome }}
+          R1_CHANGES: ${{ steps.run1.outputs.has_changes }}
+          R1_PR: ${{ steps.run1.outputs.pr_url }}
+          R1_STAGED: ${{ steps.run1.outputs.staged_count }}
+          R1_IGNORED: ${{ steps.run1.outputs.ignored_count }}
+          R1_ERR: ${{ steps.run1.outputs.error_code }}
+          R2_OUTCOME: ${{ steps.run2.outcome }}
+          R2_CHANGES: ${{ steps.run2.outputs.has_changes }}
+          R2_PR: ${{ steps.run2.outputs.pr_url }}
+          R2_ERR: ${{ steps.run2.outputs.error_code }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Live E2E Result (pr + idempotency)"
+            echo ""
+            echo "| Run | Outcome | \`has_changes\` | \`pr_url\` | \`staged\` | \`ignored\` | \`error_code\` |"
+            echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+            echo "| Run 1 | \`${R1_OUTCOME}\` | \`${R1_CHANGES}\` | ${R1_PR:-—} | \`${R1_STAGED}\` | \`${R1_IGNORED}\` | \`${R1_ERR}\` |"
+            echo "| Run 2 | \`${R2_OUTCOME}\` | \`${R2_CHANGES}\` | ${R2_PR:-—} | — | — | \`${R2_ERR}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${R1_OUTCOME}" = "success" ] && [ "${R2_OUTCOME}" = "success" ]; then
+            if [ "${R2_CHANGES}" != "false" ]; then
+              echo "::error::Expected Run 2 has_changes=false for identical Drive tree, got '${R2_CHANGES}'."
+              exit 1
+            fi
+            if [ -n "${R1_PR}" ] && [ "${R1_PR}" != "${R2_PR}" ]; then
+              echo "::error::Expected Run 2 to reuse PR '${R1_PR}', got '${R2_PR}'."
+              exit 1
+            fi
+          fi
+
+      - name: Clean up sandbox PR and branches
+        if: always()
+        env:
+          PR_URL: ${{ steps.run1.outputs.pr_url }}
+        run: |
+          if [ -n "${PR_URL}" ]; then
+            gh pr close "${PR_URL}" --delete-branch=false >/dev/null 2>&1 || true
+          fi
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${PR_BRANCH}" >/dev/null 2>&1 || true
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${SANDBOX_BRANCH}" >/dev/null 2>&1 || true

@@ -271,6 +271,24 @@ if [ "${TARGET_REAL}" != "${REPO_REAL}" ]; then
 fi
 mkdir -p "${TARGET_DIR}"
 
+# Normalize git behavior before clean-worktree verification so line-ending settings never skew status.
+git config core.autocrlf false
+git config core.quotepath false
+
+# Pre-write worktree isolation check (fail-closed before rsync touches the workspace).
+if ! git diff --cached --quiet; then
+  fail_with "DIRTY_WORKTREE" "Git index already has staged changes before sync. Commit, stash, or unstage prior changes before running this Action."
+fi
+if [ "${IS_ROOT_TARGET}" = "true" ]; then
+  if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+    fail_with "DIRTY_WORKTREE" "Repository working tree is dirty before root sync. Clean or ignore prior files before running with target_subdir='.'/'ROOT'."
+  fi
+else
+  if [ -n "$(git status --porcelain --untracked-files=all -- "${TARGET_DIR}")" ]; then
+    fail_with "DIRTY_WORKTREE" "Target directory '${TARGET_DIR}' contains uncommitted or untracked changes before sync."
+  fi
+fi
+
 PUSH_START="$(date +%s)"
 DELETE_COUNT=0
 IGNORED_COUNT=0
@@ -284,24 +302,78 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
     fail_with "INVALID_INPUT" "mirror_delete=true refused because staged file count is 0 (safety guard against wiping target directory)."
   fi
 
-  DRY_RUN_OUT="$(LC_ALL=C.UTF-8 rsync -an --delete --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/")"
-  # Strip only the exact 12-byte rsync itemize prefix "*deleting   " so leading spaces in filenames are preserved.
-  DELETE_LIST="$(printf '%s\n' "${DRY_RUN_OUT}" | sed -n 's/^\*deleting   //p' | LC_ALL=C sort -u || true)"
-  if [ -n "${DELETE_LIST}" ]; then
-    DELETE_COUNT="$(printf '%s\n' "${DELETE_LIST}" | wc -l | tr -d '[:space:]')"
-    DELETE_HASH16="$(printf '%s' "${DELETE_LIST}" | sha256sum | cut -c1-16)"
-  else
-    DELETE_COUNT=0
-    DELETE_HASH16="0000000000000000"
-  fi
-  CONFIRM_TOKEN="DELETE:${DELETE_COUNT}:${DELETE_HASH16}"
+  DRY_RUN_TMP="$(mktemp)"
+  LC_ALL=C.UTF-8 rsync -an --delete --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/" > "${DRY_RUN_TMP}"
+  DEL_LIST_TMP="$(mktemp)"
+  SNAPSHOT_META="$(python3 - "${CLEAN_SUBDIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" << 'PYSNAP'
+import hashlib
+import os
+import sys
+
+clean_subdir = sys.argv[1]
+stage_dir = os.path.abspath(sys.argv[2])
+dry_run_path = sys.argv[3]
+del_list_path = sys.argv[4]
+
+# Extract exact deletion lines after the 12-byte "*deleting   " rsync itemize prefix.
+dels = set()
+with open(dry_run_path, "r", encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n")
+        if line.startswith("*deleting   "):
+            dels.add(line[12:])
+del_lines = sorted(dels, key=lambda s: s.encode("utf-8"))
+
+with open(del_list_path, "w", encoding="utf-8") as out_fh:
+    for item in del_lines:
+        out_fh.write(item + "\n")
+
+# Collect staged files with streaming SHA-256 content hashes.
+staged = []
+for dirpath, dirnames, filenames in os.walk(stage_dir):
+    dirnames.sort()
+    for fname in sorted(filenames):
+        full = os.path.join(dirpath, fname)
+        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
+        staged.append((rel, full))
+staged.sort(key=lambda pair: pair[0].encode("utf-8"))
+
+h = hashlib.sha256()
+h.update(b"target_subdir\0")
+h.update(clean_subdir.encode("utf-8"))
+h.update(b"\n")
+h.update(b"staged\0")
+for rel, full in staged:
+    fdigest = hashlib.sha256()
+    with open(full, "rb") as sf:
+        while True:
+            buf = sf.read(65536)
+            if not buf:
+                break
+            fdigest.update(buf)
+    h.update(rel.encode("utf-8"))
+    h.update(b"\0")
+    h.update(fdigest.hexdigest().encode("ascii"))
+    h.update(b"\n")
+h.update(b"deletions\0")
+for item in del_lines:
+    h.update(item.encode("utf-8"))
+    h.update(b"\0")
+
+print(f"{len(del_lines)} {h.hexdigest()}")
+PYSNAP
+  )"
+  rm -f "${DRY_RUN_TMP}"
+  DELETE_COUNT="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $1}')"
+  DELETE_HASH64="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $2}')"
+  CONFIRM_TOKEN="DELETE:${DELETE_COUNT}:${DELETE_HASH64}"
   emit_output "planned_deletions" "${DELETE_COUNT}"
   emit_output "delete_snapshot_token" "${CONFIRM_TOKEN}"
-  echo "[INFO] mirror_delete=true — planned deletions: ${DELETE_COUNT}, snapshot_sha256_16: ${DELETE_HASH16}"
+  echo "[INFO] mirror_delete=true — planned deletions: ${DELETE_COUNT}, snapshot_sha256_64: ${DELETE_HASH64}"
 
   if [ "${DEBUG_LISTING}" = "true" ] && [ "${DELETE_COUNT}" -gt 0 ]; then
     echo "[DEBUG] Planned deletions:"
-    printf '%s\n' "${DELETE_LIST}" | safe_log_lines
+    safe_log_lines < "${DEL_LIST_TMP}"
   fi
 
   if [ "${MIRROR_DELETE_MODE}" = "PREVIEW" ]; then
@@ -332,9 +404,7 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
             echo ""
             echo "<details><summary>Planned deletion list (${DELETE_COUNT} item(s), sorted)</summary>"
             echo ""
-            DEL_TMP="$(mktemp)"
-            printf '%s\n' "${DELETE_LIST}" > "${DEL_TMP}"
-            python3 - "${DELETE_COUNT}" "${DEL_TMP}" << 'PYDEL'
+            python3 - "${DELETE_COUNT}" "${DEL_LIST_TMP}" << 'PYDEL'
 import re
 import sys
 
@@ -355,7 +425,6 @@ if total > 500:
     print(f"... (truncated; showing first 500 of {total})")
 print(fence)
 PYDEL
-            rm -f "${DEL_TMP}"
             echo "</details>"
           else
             echo "> Privacy guard: Filenames are redacted on public repositories when \`debug_listing=false\`. Re-run PREVIEW with \`debug_listing=true\` only if every filename is safe to expose publicly."
@@ -363,10 +432,12 @@ PYDEL
         fi
       } >> "${GITHUB_STEP_SUMMARY}"
     fi
+    rm -f "${DEL_LIST_TMP}"
     exit 0
   fi
 
-  if [ "${DELETE_COUNT}" != "${EXPECTED_DELETE_COUNT}" ] || [ "${DELETE_HASH16}" != "${EXPECTED_DELETE_HASH}" ]; then
+  rm -f "${DEL_LIST_TMP}"
+  if [ "${DELETE_COUNT}" != "${EXPECTED_DELETE_COUNT}" ] || [ "${DELETE_HASH64}" != "${EXPECTED_DELETE_HASH}" ]; then
     fail_with "SNAPSHOT_MISMATCH" "Snapshot mismatch: live=${CONFIRM_TOKEN} != expected=DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}. Aborting with zero deletions."
   fi
   LC_ALL=C.UTF-8 rsync -a --delete --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
@@ -376,8 +447,10 @@ else
   LC_ALL=C.UTF-8 rsync -a --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
 fi
 
-# Detect staged files silently dropped by .gitignore (excludes already-tracked files).
-IGNORED_COUNT="$(python3 - "${STAGE_DIR}" "${IS_ROOT_TARGET}" "${CLEAN_SUBDIR}" "${DEBUG_LISTING}" << 'PYIGNORE'
+# Detect staged files silently dropped by .gitignore (excludes already-tracked files)
+# and build a NUL-separated literal pathspec list for precise staging.
+STAGE_LIST_TMP="$(mktemp)"
+IGNORED_COUNT="$(python3 - "${STAGE_DIR}" "${IS_ROOT_TARGET}" "${CLEAN_SUBDIR}" "${DEBUG_LISTING}" "${STAGE_LIST_TMP}" << 'PYIGNORE'
 import os
 import re
 import subprocess
@@ -387,6 +460,7 @@ stage_dir = os.path.abspath(sys.argv[1])
 is_root = sys.argv[2] == "true"
 subdir = sys.argv[3]
 debug_listing = sys.argv[4].strip().lower() == "true"
+stage_list_out = sys.argv[5]
 
 def safe_log_str(value: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
@@ -404,6 +478,7 @@ for dirpath, dirnames, filenames in os.walk(stage_dir):
         repo_paths.append(mapped)
 
 if not repo_paths:
+    open(stage_list_out, "wb").close()
     print("0")
     sys.exit(0)
 
@@ -422,6 +497,7 @@ ignored = [
     for item in proc.stdout.split(b"\0")
     if item
 ]
+ignored_set = set(ignored)
 if ignored:
     sys.stderr.write(
         f"::warning::{len(ignored)} staged file(s) matched .gitignore and were not added to Git.\n"
@@ -431,17 +507,25 @@ if ignored:
             sys.stderr.write(f"  - ignored: {safe_log_str(p)}\n")
         if len(ignored) > 200:
             sys.stderr.write(f"  ... ({len(ignored) - 200} more)\n")
+
+to_stage = [p for p in repo_paths if p not in ignored_set]
+with open(stage_list_out, "wb") as out_fh:
+    for p in to_stage:
+        out_fh.write(p.encode("utf-8") + b"\0")
 print(len(ignored))
 PYIGNORE
 )"
 emit_output "ignored_count" "${IGNORED_COUNT}"
 
-git config core.autocrlf false
-git config core.quotepath false
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-git add -A -- "${TARGET_DIR}"
+if [ "${MIRROR_DELETE}" = "true" ]; then
+  git add -A -- "${TARGET_DIR}"
+elif [ -s "${STAGE_LIST_TMP}" ]; then
+  git --literal-pathspecs add --pathspec-from-file="${STAGE_LIST_TMP}" --pathspec-file-nul
+fi
+rm -f "${STAGE_LIST_TMP}"
 
 COMMIT_SHA_OUT="No changes"
 DELIVERED_BRANCH="${BASE_BRANCH}"

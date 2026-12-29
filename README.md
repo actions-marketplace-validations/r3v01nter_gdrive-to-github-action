@@ -63,12 +63,12 @@ Need a full workflow or a one-call wrapper for manual mobile runs? See [examples
 | `skip_nested_zips` | `"false"` | Warn and skip nested `.zip` archives instead of failing. |
 | `allow_agent_config_files` | `"false"` | Opt-in to allow AI rules / MCP config files (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.cursor/`, etc.) with a warning. |
 | `mirror_delete` | `"false"` | High-risk two-phase snapshot deletion (`rsync --delete`). |
-| `confirm_mirror_delete` | `""` | Run with empty/`PREVIEW` first, then `DELETE:<count>:<sha256_16>`. |
+| `confirm_mirror_delete` | `""` | Run with empty/`PREVIEW` first, then `DELETE:<count>:<sha256_64>`. |
 | `max_age` | `""` | Optional `rclone --max-age` filter (e.g. `24h`, `7d`); incompatible with `mirror_delete`. |
 | `exempt_github_token_sha256` | `""` | Comma-separated 64-hex SHA-256 allowlist for synthetic `GITHUB_TOKEN` test fixtures. |
 | `github_token` | `${{ github.token }}` | Used for HTTPS Git auth (`GIT_ASKPASS`, works with `persist-credentials: false`) and PR create/update. |
 
-> **Usage boundaries:** When calling this Composite Action directly, pass `target_subdir: ${{ vars.TARGET_SUBDIR }}` explicitly for repo-variable fallback (`sync-reusable.yml` reads `vars.TARGET_SUBDIR` automatically). When `target_subdir` is `.` or `ROOT`, `git add -A -- "."` stages the entire working tree—ensure earlier steps leave no unignored temporary artifacts behind.
+> **Usage boundaries:** Callers using the Composite Action directly should pass `target_subdir: ${{ vars.TARGET_SUBDIR }}` explicitly for repo-variable fallback (`sync-reusable.yml` reads it automatically). Pre-write checks require an empty Git index and a clean target directory (or clean full worktree when `target_subdir` is `.`/`ROOT`), failing closed with `DIRTY_WORKTREE` otherwise; non-mirror runs stage only synced paths via literal NUL-separated pathspecs.
 
 ## Outputs
 
@@ -82,7 +82,7 @@ Need a full workflow or a one-call wrapper for manual mobile runs? See [examples
 | `staged_bytes` | Total byte count of staged files. |
 | `ignored_count` | Number of staged files skipped by `.gitignore` during `git add`. |
 | `planned_deletions` | Planned deletion count when `mirror_delete: true`. |
-| `delete_snapshot_token` | `DELETE:<count>:<sha256_16>` token when `mirror_delete: true`. |
+| `delete_snapshot_token` | `DELETE:<count>:<sha256_64>` full-state token when `mirror_delete: true`. |
 | `error_code` | Machine-readable failure enum (e.g. `SECRET_DETECTED`, `CORRUPT_ZIP`, `AGENT_CONFIG_BLOCKED`, `DUPLICATE_DRIVE_PATH`); empty string on success. Use `if: always()` / `if: failure()` in downstream jobs to read on failure. |
 
 ## Two-Phase Mirror Delete
@@ -90,7 +90,7 @@ Need a full workflow or a one-call wrapper for manual mobile runs? See [examples
 `mirror_delete` is disabled by default, forbidden on repo root (`.` / `ROOT`), refused on empty pulls, and incompatible with `max_age`:
 
 1. **Preview**: set `mirror_delete: true` with `confirm_mirror_delete: PREVIEW` (or empty). No files are deleted; inspect the Step Summary or `delete_snapshot_token` output. On public repositories, filenames are redacted unless `debug_listing: true`.
-2. **Execute**: re-run with `confirm_mirror_delete: DELETE:<count>:<sha256_16>`. Any mismatch aborts with zero deletions (`SNAPSHOT_MISMATCH`).
+2. **Execute**: re-run with `confirm_mirror_delete: DELETE:<count>:<sha256_64>`. The 64-hex SHA-256 binds `target_subdir`, every staged file hash, and the sorted deletion list; any mismatch aborts with zero deletions (`SNAPSHOT_MISMATCH`).
 
 ## Security Guardrails
 
@@ -99,7 +99,13 @@ Need a full workflow or a one-call wrapper for manual mobile runs? See [examples
 - **Hardened ZIP extraction & Windows safety**: CP437→GBK Chinese filenames, traversal / drive-letter / symlink / NUL-byte blocks, corrupt/encrypted ZIP fail-closed errors, optional `skip_nested_zips`, collision rejection (loose-vs-ZIP, ZIP-vs-ZIP, duplicates, file-vs-dir), 64 KiB streaming limits (95 MiB per file / 500 MiB total), Windows invalid chars / trailing space or dot / reserved device name checks, and directory-level case-collision detection.
 - **Backdoor & IDE RCE defense**: permanently blocks `.git`, `.github`, `.vscode`, `.devcontainer`, `.idea`, `.husky`, `.githooks`, `.gitmodules`, `.gitattributes`, `.gitignore`, `.envrc`, and `.direnv` at any depth. Blocks AI rules and MCP configs (`.mcp.json`, `mcp.json`, `opencode.json`, `opencode.jsonc`, `.cursor/`, `.claude/`, `.gemini/`, `.windsurf/`, `.cline/`, `.roo/`, `.codex/`, `.continue/`, `.junie/`, `.kiro/`, `.amazonq/`, `.opencode/`, `.agent/`, `.agents/`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.roorules`, `.aider.conf.yml`) in both staged files and `target_subdir` (including resolved symlinks) unless `allow_agent_config_files: true`.
 - **Secret scanning & log hygiene**: credential filename regexes (including `rclone.conf`, `.git-credentials`, `_netrc`, `*.tfstate`, `*.tfvars`, `*.p8`, `*.ppk`, `*.ovpn`), UTF-32/UTF-16/UTF-8 detection, structural + binary-evidence checks for PE/ID3v2/gzip/JPEG/ASCII magics, single-NUL polyglot defense, 1 MiB overlapping scan across 20 secret classes, `.git`-pruned case-collision checks, workflow-command/tilde-fence sanitization, public-repo filename redaction, and zero secret echo.
-- **Secret isolation & cleanup**: Drive credentials are scoped only to `validate`/`pull` (`0600`, deleted on exit and in `always()`); `github_token` is scoped only to `deliver` (via ephemeral `GIT_ASKPASS`, never written to `.git/config`) and `open_pr`.
+- **Secret isolation & cleanup**: Drive credentials are scoped only to `validate`/`pull` (`0600`, deleted on exit and in `always()`); `github_token` is scoped only to `deliver` (via ephemeral `GIT_ASKPASS`, never written to `.git/config`) and `open_pr`. `sync-reusable.yml` splits `sync_direct` (`contents: write` only) from `sync_pr` (`contents: write` + `pull-requests: write`).
+
+> **Security Boundaries & Limitations:**
+> - A passing scan does **not** guarantee files are secret-free: regexes cannot catch unknown/custom credential formats or PII (IDs, invoices, private photos).
+> - Binary office/media files (`.docx`, `.xlsx`, `.pptx`, `.pdf`) and unextracted `.zip` archives (`unzip_archives: false`) are **not** inspected internally.
+> - Encrypted or password-protected archives fail closed (`ENCRYPTED_ZIP`) and are never cracked or scanned.
+> - For critical repositories or untrusted upstream sources, use `push_mode: pr` and review diffs before merging.
 
 ## Upstream Compatibility
 
@@ -124,4 +130,4 @@ bash tests/test_pull.sh
 bash tests/test_deliver.sh
 ```
 
-See [CHANGELOG.md](./CHANGELOG.md) for release notes and [SECURITY.md](./SECURITY.md) for vulnerability reporting and credential rotation. Licensed under [MIT](./LICENSE).
+See [CHANGELOG.md](./CHANGELOG.md) for release notes and [SECURITY.md](./SECURITY.md) for vulnerability reporting and credential rotation. Maintainers can trigger [.github/workflows/live-e2e.yml](./.github/workflows/live-e2e.yml) manually for isolated Drive + GitHub sandbox E2E verification. Licensed under [MIT](./LICENSE).

@@ -94,7 +94,7 @@ SUM_PRIV="${CASE_SNAP}/sum_priv.md"
     bash "${DELIVER_SH}"
 )
 TOKEN="$(get_out "${OUT_PRIV}" delete_snapshot_token)"
-if [[ ! "${TOKEN}" =~ ^DELETE:3:[0-9a-f]{16}$ ]]; then
+if [[ ! "${TOKEN}" =~ ^DELETE:3:[0-9a-f]{64}$ ]]; then
   echo "::error::[FAIL] unexpected snapshot token: ${TOKEN}"
   exit 1
 fi
@@ -615,6 +615,7 @@ git -C "${CASE_IGN}/work" commit -q -m "add gitignore and tracked exception"
 git -C "${CASE_IGN}/work" push -q origin main
 
 cp -r "${CASE_IGN}/work/inbox/gdrive/." "${CASE_IGN}/stage/"
+printf 'updated tracked content\n' > "${CASE_IGN}/stage/tracked.ignored"
 printf 'drop 1\n' > "${CASE_IGN}/stage/secret_drop_1.ignored"
 printf 'drop 2\n' > "${CASE_IGN}/stage/secret_drop_2.ignored"
 printf 'kept ok\n' > "${CASE_IGN}/stage/kept_ok.md"
@@ -624,12 +625,20 @@ SUM_IGN_Q="${CASE_IGN}/sum_q.md"
 IGN_Q_LOG="$(
   cd "${CASE_IGN}/work"
   env STAGE_DIR="${CASE_IGN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
-    PUSH_MODE=direct DEBUG_LISTING=false STAGED_COUNT=8 STAGED_BYTES=100 \
+    PUSH_MODE=direct DEBUG_LISTING=false STAGED_COUNT=8 STAGED_BYTES=120 \
     GITHUB_OUTPUT="${OUT_IGN_Q}" GITHUB_STEP_SUMMARY="${SUM_IGN_Q}" \
     bash "${DELIVER_SH}" 2>&1
 )"
 if [ "$(get_out "${OUT_IGN_Q}" ignored_count)" != "2" ]; then
   echo "::error::[FAIL] expected ignored_count=2, got $(get_out "${OUT_IGN_Q}" ignored_count): ${IGN_Q_LOG}"
+  exit 1
+fi
+if ! git -C "${CASE_IGN}/work" show HEAD:inbox/gdrive/tracked.ignored | grep -q 'updated tracked content'; then
+  echo "::error::[FAIL] tracked .gitignore file was not updated by precise staging"
+  exit 1
+fi
+if git -C "${CASE_IGN}/work" ls-files | grep -q 'secret_drop_'; then
+  echo "::error::[FAIL] untracked .gitignore file was unexpectedly committed"
   exit 1
 fi
 if ! printf '%s' "${IGN_Q_LOG}" | grep -q '::warning::2 staged file(s) matched .gitignore'; then
@@ -901,5 +910,196 @@ if [ -e "${CASE_SYM}/work/.cursor/rules" ]; then
   exit 1
 fi
 echo "[PASS] symlink-target-revalidation-before-mkdir"
+
+# --- 11. Worktree isolation (DIRTY_WORKTREE) & unrelated build artifact immunity ---
+CASE_DIRTY="$(setup_repo dirty)"
+printf 'incoming\n' > "${CASE_DIRTY}/stage/incoming.md"
+
+# 11a. Root mode refuses untracked dirty file in repo
+printf 'leftover\n' > "${CASE_DIRTY}/work/dirty.tmp"
+OUT_DRT1="${CASE_DIRTY}/out_drt1.txt"
+: > "${OUT_DRT1}"
+if (
+  cd "${CASE_DIRTY}/work"
+  env STAGE_DIR="${CASE_DIRTY}/stage" IS_ROOT_TARGET=true CLEAN_SUBDIR="" \
+    PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=9 \
+    GITHUB_OUTPUT="${OUT_DRT1}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] root sync should reject dirty worktree"
+  exit 1
+fi
+[ "$(get_out "${OUT_DRT1}" error_code)" = "DIRTY_WORKTREE" ]
+if [ ! -f "${CASE_DIRTY}/work/dirty.tmp" ] || [ -f "${CASE_DIRTY}/work/incoming.md" ]; then
+  echo "::error::[FAIL] root dirty check modified workspace or lost dirty file"
+  exit 1
+fi
+rm -f "${CASE_DIRTY}/work/dirty.tmp"
+
+# 11b. Non-empty index (pre-staged unrelated file) rejected even in subdir mode
+printf 'prior staged\n' > "${CASE_DIRTY}/work/prestaged.txt"
+git -C "${CASE_DIRTY}/work" add prestaged.txt
+OUT_DRT2="${CASE_DIRTY}/out_drt2.txt"
+: > "${OUT_DRT2}"
+if (
+  cd "${CASE_DIRTY}/work"
+  env STAGE_DIR="${CASE_DIRTY}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=9 \
+    GITHUB_OUTPUT="${OUT_DRT2}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] subdir sync should reject pre-staged git index"
+  exit 1
+fi
+[ "$(get_out "${OUT_DRT2}" error_code)" = "DIRTY_WORKTREE" ]
+git -C "${CASE_DIRTY}/work" reset -q HEAD -- prestaged.txt
+rm -f "${CASE_DIRTY}/work/prestaged.txt"
+
+# 11c. Subdir mode ignores unrelated build artifact outside target_subdir
+mkdir -p "${CASE_DIRTY}/work/dist"
+printf 'build output\n' > "${CASE_DIRTY}/work/dist/tmp.txt"
+OUT_DRT3="${CASE_DIRTY}/out_drt3.txt"
+: > "${OUT_DRT3}"
+(
+  cd "${CASE_DIRTY}/work"
+  env STAGE_DIR="${CASE_DIRTY}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=1 STAGED_BYTES=9 \
+    GITHUB_OUTPUT="${OUT_DRT3}" bash "${DELIVER_SH}"
+)
+[ "$(get_out "${OUT_DRT3}" has_changes)" = "true" ]
+if git -C "${CASE_DIRTY}/work" show --name-only --pretty='' HEAD | grep -q '^dist/tmp.txt$'; then
+  echo "::error::[FAIL] subdir sync committed unrelated dist/tmp.txt"
+  exit 1
+fi
+if [ ! -f "${CASE_DIRTY}/work/dist/tmp.txt" ]; then
+  echo "::error::[FAIL] subdir sync deleted unrelated dist/tmp.txt"
+  exit 1
+fi
+echo "[PASS] worktree-isolation-and-precise-staging"
+
+# --- 12. Full-state 64-hex snapshot binding: subdir, 1-byte stage change, concurrent target change ---
+CASE_S64="$(setup_repo snap64)"
+mkdir -p "${CASE_S64}/work/inbox/dir_a" "${CASE_S64}/work/inbox/dir_b"
+printf 'same keep\n' > "${CASE_S64}/work/inbox/dir_a/keep.md"
+printf 'same old\n' > "${CASE_S64}/work/inbox/dir_a/old.md"
+printf 'same keep\n' > "${CASE_S64}/work/inbox/dir_b/keep.md"
+printf 'same old\n' > "${CASE_S64}/work/inbox/dir_b/old.md"
+git -C "${CASE_S64}/work" add -A
+git -C "${CASE_S64}/work" commit -q -m "seed dir_a and dir_b"
+git -C "${CASE_S64}/work" push -q origin main
+printf 'same keep\n' > "${CASE_S64}/stage/keep.md"
+
+OUT_S64_P="${CASE_S64}/out_p.txt"
+: > "${OUT_S64_P}"
+(
+  cd "${CASE_S64}/work"
+  env STAGE_DIR="${CASE_S64}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/dir_a" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=10 \
+    GITHUB_OUTPUT="${OUT_S64_P}" bash "${DELIVER_SH}"
+)
+S64_TOK="$(get_out "${OUT_S64_P}" delete_snapshot_token)"
+S64_CNT="$(printf '%s' "${S64_TOK}" | cut -d':' -f2)"
+S64_HASH="$(printf '%s' "${S64_TOK}" | cut -d':' -f3)"
+if [[ ! "${S64_TOK}" =~ ^DELETE:1:[0-9a-f]{64}$ ]]; then
+  echo "::error::[FAIL] unexpected 64-hex token: ${S64_TOK}"
+  exit 1
+fi
+
+# 12a. Reusing dir_a token against dir_b (identical deletion list) must fail
+OUT_S64_DIR="${CASE_S64}/out_dir.txt"
+: > "${OUT_S64_DIR}"
+if (
+  cd "${CASE_S64}/work"
+  env STAGE_DIR="${CASE_S64}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/dir_b" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${S64_CNT}" EXPECTED_DELETE_HASH="${S64_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=10 GITHUB_OUTPUT="${OUT_S64_DIR}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] cross-directory token reuse should fail SNAPSHOT_MISMATCH"
+  exit 1
+fi
+[ "$(get_out "${OUT_S64_DIR}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ -f "${CASE_S64}/work/inbox/dir_b/old.md" ]
+
+# 12b. Changing 1 byte in staged file (same deletion list) must fail
+printf 'same keex\n' > "${CASE_S64}/stage/keep.md"
+OUT_S64_BYTE="${CASE_S64}/out_byte.txt"
+: > "${OUT_S64_BYTE}"
+if (
+  cd "${CASE_S64}/work"
+  env STAGE_DIR="${CASE_S64}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/dir_a" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${S64_CNT}" EXPECTED_DELETE_HASH="${S64_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=10 GITHUB_OUTPUT="${OUT_S64_BYTE}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] 1-byte staged file mutation should fail SNAPSHOT_MISMATCH"
+  exit 1
+fi
+[ "$(get_out "${OUT_S64_BYTE}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ -f "${CASE_S64}/work/inbox/dir_a/old.md" ]
+printf 'same keep\n' > "${CASE_S64}/stage/keep.md"
+
+# 12c. Concurrent committed addition in target dir after PREVIEW must fail zero-delete
+printf 'concurrent file\n' > "${CASE_S64}/work/inbox/dir_a/concurrent_new.md"
+git -C "${CASE_S64}/work" add inbox/dir_a/concurrent_new.md
+git -C "${CASE_S64}/work" commit -q -m "concurrent target change"
+git -C "${CASE_S64}/work" push -q origin main
+OUT_S64_CONC="${CASE_S64}/out_conc.txt"
+: > "${OUT_S64_CONC}"
+if (
+  cd "${CASE_S64}/work"
+  env STAGE_DIR="${CASE_S64}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/dir_a" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${S64_CNT}" EXPECTED_DELETE_HASH="${S64_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=10 GITHUB_OUTPUT="${OUT_S64_CONC}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] concurrent target change should fail SNAPSHOT_MISMATCH"
+  exit 1
+fi
+[ "$(get_out "${OUT_S64_CONC}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ -f "${CASE_S64}/work/inbox/dir_a/old.md" ]
+[ -f "${CASE_S64}/work/inbox/dir_a/concurrent_new.md" ]
+echo "[PASS] snapshot-64-binds-subdir-staged-bytes-and-concurrent-changes"
+
+# --- 13. Special chars (leading space, Chinese, single quote, $, ~) in mirror delete PREVIEW -> EXECUTE ---
+CASE_SPEC="$(setup_repo specname)"
+SPEC_NAME=" 中文'a\$b~c.md"
+printf 'special old\n' > "${CASE_SPEC}/work/inbox/gdrive/${SPEC_NAME}"
+git -C "${CASE_SPEC}/work" add -A
+git -C "${CASE_SPEC}/work" commit -q -m "add special filename"
+git -C "${CASE_SPEC}/work" push -q origin main
+printf 'keep\n' > "${CASE_SPEC}/stage/keep.md"
+printf 'old a\n' > "${CASE_SPEC}/stage/a.md"
+printf 'old b\n' > "${CASE_SPEC}/stage/b.md"
+printf 'old zh\n' > "${CASE_SPEC}/stage/测试删除.md"
+
+OUT_SPEC_P="${CASE_SPEC}/out_spec_p.txt"
+SUM_SPEC_P="${CASE_SPEC}/sum_spec_p.md"
+: > "${OUT_SPEC_P}"; : > "${SUM_SPEC_P}"
+(
+  cd "${CASE_SPEC}/work"
+  env STAGE_DIR="${CASE_SPEC}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW IS_PRIVATE_REPO=true DEBUG_LISTING=true \
+    STAGED_COUNT=4 STAGED_BYTES=25 GITHUB_OUTPUT="${OUT_SPEC_P}" GITHUB_STEP_SUMMARY="${SUM_SPEC_P}" \
+    bash "${DELIVER_SH}"
+)
+if ! grep -Fxq "${SPEC_NAME}" "${SUM_SPEC_P}"; then
+  echo "::error::[FAIL] special filename corrupted in preview summary:"
+  cat "${SUM_SPEC_P}"
+  exit 1
+fi
+SPEC_TOK="$(get_out "${OUT_SPEC_P}" delete_snapshot_token)"
+SPEC_CNT="$(printf '%s' "${SPEC_TOK}" | cut -d':' -f2)"
+SPEC_HASH="$(printf '%s' "${SPEC_TOK}" | cut -d':' -f3)"
+(
+  cd "${CASE_SPEC}/work"
+  env STAGE_DIR="${CASE_SPEC}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${SPEC_CNT}" EXPECTED_DELETE_HASH="${SPEC_HASH}" \
+    STAGED_COUNT=4 STAGED_BYTES=25 bash "${DELIVER_SH}"
+)
+if [ -e "${CASE_SPEC}/work/inbox/gdrive/${SPEC_NAME}" ]; then
+  echo "::error::[FAIL] EXECUTE failed to delete special-char file"
+  exit 1
+fi
+echo "[PASS] mirror-delete-special-chars-roundtrip"
 
 echo "All deliver.sh end-to-end tests passed."

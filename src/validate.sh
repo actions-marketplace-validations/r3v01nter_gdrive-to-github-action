@@ -135,13 +135,13 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
     EXPECTED_DELETE_COUNT="0"
     EXPECTED_DELETE_HASH=""
     echo "[INFO] mirror_delete=true in PREVIEW mode (dry-run only, no files will be deleted)."
-  elif printf '%s' "${CONFIRM_DEL}" | grep -Eq '^DELETE:[1-9][0-9]*:[0-9a-f]{16}$'; then
+  elif printf '%s' "${CONFIRM_DEL}" | grep -Eq '^DELETE:[1-9][0-9]*:[0-9a-f]{64}$'; then
     MIRROR_DELETE_MODE="EXECUTE"
     EXPECTED_DELETE_COUNT="$(printf '%s' "${CONFIRM_DEL}" | cut -d':' -f2)"
     EXPECTED_DELETE_HASH="$(printf '%s' "${CONFIRM_DEL}" | cut -d':' -f3)"
     echo "[INFO] mirror_delete=true armed for snapshot DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}"
   else
-    fail_with "INVALID_INPUT" "Invalid confirm_mirror_delete='${CONFIRM_DEL}'. Use empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_16>'."
+    fail_with "INVALID_INPUT" "Invalid confirm_mirror_delete='${CONFIRM_DEL}'. Use empty/'PREVIEW' first, then 'DELETE:<count>:<sha256_64>'."
   fi
 else
   MIRROR_DELETE_MODE="OFF"

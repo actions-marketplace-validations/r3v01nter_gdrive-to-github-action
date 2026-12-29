@@ -1,6 +1,8 @@
 # Google Drive to GitHub Sync
 
 [![CI](https://github.com/r3v01nter/gdrive-to-github-action/actions/workflows/ci.yml/badge.svg)](https://github.com/r3v01nter/gdrive-to-github-action/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/r3v01nter/gdrive-to-github-action)](https://github.com/r3v01nter/gdrive-to-github-action/releases/latest)
+[![Marketplace](https://img.shields.io/badge/GitHub%20Marketplace-Google%20Drive%20to%20GitHub%20Sync-blue?logo=github)](https://github.com/marketplace/actions/google-drive-to-github-sync)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 Pull files, `.zip` bundles, and native Google Docs from a Google Drive folder into any GitHub repository with SHA256-pinned `rclone`, hardened archive extraction, AI rules-file backdoor protection, secret scanning, two-phase snapshot deletion, and idempotent Pull Request delivery.

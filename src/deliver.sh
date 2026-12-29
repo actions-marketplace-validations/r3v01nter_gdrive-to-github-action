@@ -178,7 +178,7 @@ open_pr() {
     echo "[INFO] Created PR: ${pr_url}"
   fi
 
-  if [ "${pr_mutated}" = "true" ] && [ -n "${PR_LABELS:-}" ]; then
+  if [ -n "${pr_url:-}" ] && [ -n "${PR_LABELS:-}" ]; then
     local lbl_tmp lbl err_lbl
     lbl_tmp="$(mktemp)"
     if python3 - "${lbl_tmp}" << 'PYLBLPARSE'
@@ -224,6 +224,108 @@ PYLBLPARSE
   fi
 }
 
+compute_snapshot_meta() {
+  local clean_subdir="$1"
+  local target_dir="$2"
+  local stage_dir="$3"
+  local dry_run_tmp="$4"
+  local del_list_tmp="$5"
+  local base_head_sha="$6"
+  python3 - "${clean_subdir}" "${target_dir}" "${stage_dir}" "${dry_run_tmp}" "${del_list_tmp}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" "${base_head_sha}" << 'PYSNAP'
+import hashlib
+import os
+import re
+import stat
+import sys
+
+clean_subdir = sys.argv[1]
+target_dir = os.path.abspath(sys.argv[2])
+stage_dir = os.path.abspath(sys.argv[3])
+dry_run_path = sys.argv[4]
+del_list_path = sys.argv[5]
+debug_listing = sys.argv[6].strip().lower() == "true"
+is_private = sys.argv[7].strip().lower() == "true"
+base_head_sha = sys.argv[8].strip()
+
+def safe_log_str(value: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
+    if cleaned.startswith("::"):
+        cleaned = "\\" + cleaned
+    return cleaned
+
+def stream_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as sf:
+        while True:
+            buf = sf.read(65536)
+            if not buf:
+                break
+            digest.update(buf)
+    return digest.hexdigest()
+
+dels = set()
+with open(dry_run_path, "r", encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n")
+        if line.startswith("*deleting   "):
+            dels.add(line[12:])
+del_lines = sorted(dels, key=lambda s: s.encode("utf-8"))
+
+with open(del_list_path, "w", encoding="utf-8") as out_fh:
+    for item in del_lines:
+        out_fh.write(item + "\n")
+
+staged = []
+for dirpath, dirnames, filenames in os.walk(stage_dir):
+    dirnames.sort()
+    for fname in sorted(filenames):
+        full = os.path.join(dirpath, fname)
+        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
+        staged.append((rel, full))
+staged.sort(key=lambda pair: pair[0].encode("utf-8"))
+
+h = hashlib.sha256()
+h.update(b"base_head\0" + base_head_sha.encode("ascii") + b"\n")
+h.update(b"target_subdir\0" + clean_subdir.encode("utf-8") + b"\n")
+h.update(b"staged\0")
+for rel, full in staged:
+    st = os.lstat(full)
+    mode = stat.S_IMODE(st.st_mode)
+    if stat.S_ISLNK(st.st_mode):
+        h.update(f"symlink\0{rel}\0{mode:04o}\0".encode("utf-8"))
+        h.update(os.readlink(full).encode("utf-8", errors="surrogateescape") + b"\n")
+    else:
+        h.update(f"file\0{rel}\0{mode:04o}\0".encode("utf-8"))
+        h.update(stream_sha256(full).encode("ascii") + b"\n")
+
+# Bind every planned deletion entry's real on-disk type, POSIX mode, symlink target, or content hash without following symlinks.
+h.update(b"deletions\0")
+for item in del_lines:
+    rel_key = item[:-1] if item.endswith("/") else item
+    full = os.path.join(target_dir, rel_key)
+    if "\x00" in item or not rel_key or not os.path.lexists(full):
+        if debug_listing or is_private:
+            sys.stderr.write(f"[ERROR] Unresolvable deletion path in target directory: {safe_log_str(item)}\n")
+        else:
+            sys.stderr.write("[ERROR] Unresolvable deletion path in target directory (<redacted>; set debug_listing=true only if filenames are safe to expose).\n")
+        sys.exit(42)
+    st = os.lstat(full)
+    mode = stat.S_IMODE(st.st_mode)
+    if stat.S_ISLNK(st.st_mode):
+        h.update(f"symlink\0{item}\0".encode("utf-8"))
+        h.update(os.readlink(full).encode("utf-8", errors="surrogateescape") + b"\n")
+    elif stat.S_ISDIR(st.st_mode):
+        h.update(f"dir\0{item}\0{mode:04o}\n".encode("utf-8"))
+    elif stat.S_ISREG(st.st_mode):
+        h.update(f"file\0{item}\0{mode:04o}\0".encode("utf-8"))
+        h.update(stream_sha256(full).encode("ascii") + b"\n")
+    else:
+        h.update(f"other\0{item}\0{stat.S_IFMT(st.st_mode)}\0{mode:04o}\n".encode("utf-8"))
+
+print(f"{len(del_lines)} {h.hexdigest()}")
+PYSNAP
+}
+
 if [ "${1:-}" = "--open-pr" ]; then
   open_pr
   exit 0
@@ -256,6 +358,28 @@ fi
 if ! command -v rsync >/dev/null 2>&1; then
   fail_with "INVALID_INPUT" "rsync is required."
 fi
+
+# Independently count regular files in STAGE_DIR to prevent spoofed STAGED_COUNT bypassing empty-stage guards.
+ACTUAL_STAGED_COUNT="$(python3 - "${STAGE_DIR}" << 'PYCNT'
+import os, stat, sys
+stage_dir = os.path.abspath(sys.argv[1])
+count = 0
+for dirpath, dirnames, filenames in os.walk(stage_dir):
+    for fn in filenames:
+        full = os.path.join(dirpath, fn)
+        st = os.lstat(full)
+        if stat.S_ISREG(st.st_mode):
+            count += 1
+print(count)
+PYCNT
+)"
+if ! printf '%s' "${STAGED_COUNT}" | grep -Eq '^[0-9]+$'; then
+  fail_with "INVALID_INPUT" "Invalid STAGED_COUNT='${STAGED_COUNT}' (expected non-negative integer)."
+fi
+if [ "${STAGED_COUNT}" -ne "${ACTUAL_STAGED_COUNT}" ]; then
+  fail_with "INVALID_INPUT" "STAGED_COUNT mismatch: reported=${STAGED_COUNT} != actual=${ACTUAL_STAGED_COUNT}."
+fi
+STAGED_COUNT="${ACTUAL_STAGED_COUNT}"
 
 # Resolve actual checked-out branch instead of blindly trusting GITHUB_REF_NAME.
 CHECKED_OUT_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
@@ -364,94 +488,23 @@ PUSH_START="$(date +%s)"
 DELETE_COUNT=0
 IGNORED_COUNT=0
 CONFIRM_TOKEN=""
+BASE_HEAD_SHA="$(git rev-parse HEAD)"
 
 if [ "${DRY_RUN}" = "true" ]; then
   if [ "${MIRROR_DELETE}" = "true" ]; then
     if [ "${IS_ROOT_TARGET}" = "true" ]; then
       fail_with "INVALID_INPUT" "mirror_delete=true is forbidden for repository root."
     fi
-    if [ "${STAGED_COUNT}" -eq 0 ]; then
+    if [ "${ACTUAL_STAGED_COUNT}" -eq 0 ]; then
       fail_with "INVALID_INPUT" "mirror_delete=true refused because staged file count is 0 (safety guard against wiping target directory)."
     fi
   fi
   DRY_RUN_TMP="$(mktemp)"
   DEL_LIST_TMP="$(mktemp)"
   if [ "${MIRROR_DELETE}" = "true" ]; then
-    LC_ALL=C.UTF-8 rsync -an --delete --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
+    LC_ALL=C.UTF-8 rsync -an --checksum --delete --itemize-changes --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
     PYSNAP_RC=0
-    SNAPSHOT_META="$(python3 - "${CLEAN_SUBDIR}" "${RSYNC_TARGET}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" << 'PYDRYSNAP'
-import hashlib, os, re, stat, sys
-
-clean_subdir = sys.argv[1]
-target_dir = os.path.abspath(sys.argv[2])
-stage_dir = os.path.abspath(sys.argv[3])
-dry_run_path = sys.argv[4]
-del_list_path = sys.argv[5]
-debug_listing = sys.argv[6].strip().lower() == "true"
-is_private = sys.argv[7].strip().lower() == "true"
-
-def safe_log_str(value: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
-    if cleaned.startswith("::"):
-        cleaned = "\\" + cleaned
-    return cleaned
-
-def stream_sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as sf:
-        while True:
-            buf = sf.read(65536)
-            if not buf:
-                break
-            digest.update(buf)
-    return digest.hexdigest()
-
-dels = set()
-with open(dry_run_path, "r", encoding="utf-8", errors="replace") as fh:
-    for raw in fh:
-        line = raw.rstrip("\r\n")
-        if line.startswith("*deleting   "):
-            dels.add(line[12:])
-del_lines = sorted(dels, key=lambda s: s.encode("utf-8"))
-with open(del_list_path, "w", encoding="utf-8") as out_fh:
-    for item in del_lines:
-        out_fh.write(item + "\n")
-
-staged = []
-for dirpath, dirnames, filenames in os.walk(stage_dir):
-    dirnames.sort()
-    for fname in sorted(filenames):
-        full = os.path.join(dirpath, fname)
-        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
-        staged.append((rel, full))
-staged.sort(key=lambda pair: pair[0].encode("utf-8"))
-
-h = hashlib.sha256()
-h.update(b"target_subdir\0" + clean_subdir.encode("utf-8") + b"\nstaged\0")
-for rel, full in staged:
-    h.update(rel.encode("utf-8") + b"\0" + stream_sha256(full).encode("ascii") + b"\n")
-h.update(b"deletions\0")
-for item in del_lines:
-    rel_key = item[:-1] if item.endswith("/") else item
-    full = os.path.join(target_dir, rel_key)
-    if "\x00" in item or not rel_key or not os.path.lexists(full):
-        if debug_listing or is_private:
-            sys.stderr.write(f"[ERROR] Unresolvable deletion path in target directory: {safe_log_str(item)}\n")
-        else:
-            sys.stderr.write("[ERROR] Unresolvable deletion path in target directory (<redacted>; set debug_listing=true only if filenames are safe to expose).\n")
-        sys.exit(42)
-    st = os.lstat(full)
-    if stat.S_ISLNK(st.st_mode):
-        h.update(b"symlink\0" + item.encode("utf-8") + b"\0" + os.readlink(full).encode("utf-8", errors="surrogateescape") + b"\n")
-    elif stat.S_ISDIR(st.st_mode):
-        h.update(b"dir\0" + item.encode("utf-8") + b"\n")
-    elif stat.S_ISREG(st.st_mode):
-        h.update(b"file\0" + item.encode("utf-8") + b"\0" + stream_sha256(full).encode("ascii") + b"\n")
-    else:
-        h.update(b"other\0" + item.encode("utf-8") + b"\0" + str(stat.S_IFMT(st.st_mode)).encode("ascii") + b"\n")
-print(f"{len(del_lines)} {h.hexdigest()}")
-PYDRYSNAP
-    )" || PYSNAP_RC=$?
+    SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${RSYNC_TARGET}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}")" || PYSNAP_RC=$?
     if [ "${PYSNAP_RC}" -ne 0 ]; then
       rm -f "${DRY_RUN_TMP}" "${DEL_LIST_TMP}"
       if [ "${PYSNAP_RC}" -eq 42 ]; then
@@ -463,7 +516,7 @@ PYDRYSNAP
     DELETE_HASH64="$(printf '%s' "${SNAPSHOT_META}" | awk '{print $2}')"
     CONFIRM_TOKEN="DELETE:${DELETE_COUNT}:${DELETE_HASH64}"
   else
-    LC_ALL=C.UTF-8 rsync -an --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
+    LC_ALL=C.UTF-8 rsync -an --checksum --itemize-changes --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${RSYNC_TARGET}/" > "${DRY_RUN_TMP}"
   fi
 
   DRY_STATS="$(python3 - "${DRY_RUN_TMP}" << 'PYDRYSTAT'
@@ -548,118 +601,15 @@ if [ "${MIRROR_DELETE}" = "true" ]; then
   if [ "${IS_ROOT_TARGET}" = "true" ]; then
     fail_with "INVALID_INPUT" "mirror_delete=true is forbidden for repository root."
   fi
-  if [ "${STAGED_COUNT}" -eq 0 ]; then
+  if [ "${ACTUAL_STAGED_COUNT}" -eq 0 ]; then
     fail_with "INVALID_INPUT" "mirror_delete=true refused because staged file count is 0 (safety guard against wiping target directory)."
   fi
 
   DRY_RUN_TMP="$(mktemp)"
-  LC_ALL=C.UTF-8 rsync -an --delete --itemize-changes --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/" > "${DRY_RUN_TMP}"
+  LC_ALL=C.UTF-8 rsync -an --checksum --delete --itemize-changes --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${TARGET_DIR}/" > "${DRY_RUN_TMP}"
   DEL_LIST_TMP="$(mktemp)"
   PYSNAP_RC=0
-  SNAPSHOT_META="$(python3 - "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${DEBUG_LISTING}" "${IS_PRIVATE_REPO}" << 'PYSNAP'
-import hashlib
-import os
-import re
-import stat
-import sys
-
-clean_subdir = sys.argv[1]
-target_dir = os.path.abspath(sys.argv[2])
-stage_dir = os.path.abspath(sys.argv[3])
-dry_run_path = sys.argv[4]
-del_list_path = sys.argv[5]
-debug_listing = sys.argv[6].strip().lower() == "true"
-is_private = sys.argv[7].strip().lower() == "true"
-
-def safe_log_str(value: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", value)
-    if cleaned.startswith("::"):
-        cleaned = "\\" + cleaned
-    return cleaned
-
-def stream_sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as sf:
-        while True:
-            buf = sf.read(65536)
-            if not buf:
-                break
-            digest.update(buf)
-    return digest.hexdigest()
-
-# Extract exact deletion lines after the 12-byte "*deleting   " rsync itemize prefix.
-dels = set()
-with open(dry_run_path, "r", encoding="utf-8", errors="replace") as fh:
-    for raw in fh:
-        line = raw.rstrip("\r\n")
-        if line.startswith("*deleting   "):
-            dels.add(line[12:])
-del_lines = sorted(dels, key=lambda s: s.encode("utf-8"))
-
-with open(del_list_path, "w", encoding="utf-8") as out_fh:
-    for item in del_lines:
-        out_fh.write(item + "\n")
-
-# Collect staged files with streaming SHA-256 content hashes.
-staged = []
-for dirpath, dirnames, filenames in os.walk(stage_dir):
-    dirnames.sort()
-    for fname in sorted(filenames):
-        full = os.path.join(dirpath, fname)
-        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
-        staged.append((rel, full))
-staged.sort(key=lambda pair: pair[0].encode("utf-8"))
-
-h = hashlib.sha256()
-h.update(b"target_subdir\0")
-h.update(clean_subdir.encode("utf-8"))
-h.update(b"\n")
-h.update(b"staged\0")
-for rel, full in staged:
-    h.update(rel.encode("utf-8"))
-    h.update(b"\0")
-    h.update(stream_sha256(full).encode("ascii"))
-    h.update(b"\n")
-
-# Bind every planned deletion entry's real on-disk type, symlink target, or file content hash without following symlinks.
-h.update(b"deletions\0")
-for item in del_lines:
-    rel_key = item[:-1] if item.endswith("/") else item
-    full = os.path.join(target_dir, rel_key)
-    if "\x00" in item or not rel_key or not os.path.lexists(full):
-        if debug_listing or is_private:
-            sys.stderr.write(f"[ERROR] Unresolvable deletion path in target directory: {safe_log_str(item)}\n")
-        else:
-            sys.stderr.write("[ERROR] Unresolvable deletion path in target directory (<redacted>; set debug_listing=true only if filenames are safe to expose).\n")
-        sys.exit(42)
-    st = os.lstat(full)
-    if stat.S_ISLNK(st.st_mode):
-        link_target = os.readlink(full)
-        h.update(b"symlink\0")
-        h.update(item.encode("utf-8"))
-        h.update(b"\0")
-        h.update(link_target.encode("utf-8", errors="surrogateescape"))
-        h.update(b"\n")
-    elif stat.S_ISDIR(st.st_mode):
-        h.update(b"dir\0")
-        h.update(item.encode("utf-8"))
-        h.update(b"\n")
-    elif stat.S_ISREG(st.st_mode):
-        h.update(b"file\0")
-        h.update(item.encode("utf-8"))
-        h.update(b"\0")
-        h.update(stream_sha256(full).encode("ascii"))
-        h.update(b"\n")
-    else:
-        h.update(b"other\0")
-        h.update(item.encode("utf-8"))
-        h.update(b"\0")
-        h.update(str(stat.S_IFMT(st.st_mode)).encode("ascii"))
-        h.update(b"\n")
-
-print(f"{len(del_lines)} {h.hexdigest()}")
-PYSNAP
-  )" || PYSNAP_RC=$?
+  SNAPSHOT_META="$(compute_snapshot_meta "${CLEAN_SUBDIR}" "${TARGET_DIR}" "${STAGE_DIR}" "${DRY_RUN_TMP}" "${DEL_LIST_TMP}" "${BASE_HEAD_SHA}")" || PYSNAP_RC=$?
   rm -f "${DRY_RUN_TMP}"
   if [ "${PYSNAP_RC}" -ne 0 ]; then
     rm -f "${DEL_LIST_TMP}"
@@ -744,11 +694,11 @@ PYDEL
   if [ "${DELETE_COUNT}" != "${EXPECTED_DELETE_COUNT}" ] || [ "${DELETE_HASH64}" != "${EXPECTED_DELETE_HASH}" ]; then
     fail_with "SNAPSHOT_MISMATCH" "Snapshot mismatch: live=${CONFIRM_TOKEN} != expected=DELETE:${EXPECTED_DELETE_COUNT}:${EXPECTED_DELETE_HASH}. Aborting with zero deletions."
   fi
-  LC_ALL=C.UTF-8 rsync -a --delete --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
+  LC_ALL=C.UTF-8 rsync -a --checksum --delete --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
 else
   emit_output "planned_deletions" "0"
   emit_output "delete_snapshot_token" ""
-  LC_ALL=C.UTF-8 rsync -a --exclude='.git' --exclude='.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
+  LC_ALL=C.UTF-8 rsync -a --checksum --exclude='/.git' --exclude='/.github' "${STAGE_DIR}/" "${TARGET_DIR}/"
 fi
 
 # Detect staged files silently dropped by .gitignore (excludes already-tracked files)

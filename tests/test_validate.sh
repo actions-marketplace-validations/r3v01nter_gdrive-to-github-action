@@ -237,4 +237,40 @@ LONG_LBL="$(python3 -c 'print("x" * 51)')"
 assert_fail "pr-label-too-long-blocked" "Invalid pr_labels" "INVALID_INPUT" RAW_PR_LABELS="${LONG_LBL}"
 assert_fail "pr-label-ctrl-char-blocked" "Invalid pr_labels" "INVALID_INPUT" RAW_PR_LABELS=$'ok,bad\x08lbl'
 
+# 15. F-19: strict brace matching and leading rclone filter modifier rejection
+assert_fail "patterns-unclosed-brace-blocked" "Invalid include_patterns" "INVALID_INPUT" \
+  RAW_INCLUDE_PATTERNS='*.{md,txt'
+assert_fail "patterns-extra-closing-brace-blocked" "Invalid exclude_patterns" "INVALID_INPUT" \
+  RAW_EXCLUDE_PATTERNS='*.tmp}'
+assert_fail "patterns-deep-brace-nesting-blocked" "Invalid include_patterns" "INVALID_INPUT" \
+  RAW_INCLUDE_PATTERNS='a/{b/{c/{d/{e}}}}'
+assert_fail "patterns-leading-plus-modifier-blocked" "Invalid include_patterns" "INVALID_INPUT" \
+  RAW_INCLUDE_PATTERNS='+ secret.txt'
+assert_fail "patterns-leading-comment-blocked" "Invalid exclude_patterns" "INVALID_INPUT" \
+  RAW_EXCLUDE_PATTERNS='# comment'
+assert_fail "patterns-leading-semicolon-blocked" "Invalid exclude_patterns" "INVALID_INPUT" \
+  RAW_EXCLUDE_PATTERNS='; comment'
+assert_fail "patterns-leading-minus-modifier-blocked" "Invalid include_patterns" "INVALID_INPUT" \
+  RAW_INCLUDE_PATTERNS='- *.md'
+assert_fail "patterns-leading-bang-modifier-blocked" "Invalid exclude_patterns" "INVALID_INPUT" \
+  RAW_EXCLUDE_PATTERNS='! keep.md'
+
+# 16. F-17: mask_secret escapes %, CR, and LF for ::add-mask:: and masks SA private_key lines
+PCT_TOK=$'synthetic%tok\nline2_123456'
+PCT_LOG="$(run_validate GDRIVE_SA_JSON="" GDRIVE_ACCESS_TOKEN="${PCT_TOK}" 2>&1 || true)"
+if ! printf '%s\n' "${PCT_LOG}" | grep -Fq '::add-mask::synthetic%25tok%0Aline2_123456'; then
+  echo "::error::[FAIL] mask_secret did not escape % and newline: ${PCT_LOG}"
+  exit 1
+fi
+SA_MASK_LOG="$(run_validate GDRIVE_SA_JSON='{"type":"service_account","client_email":"svc@demo.iam.gserviceaccount.com","private_key":"pk_line_1\npk_line%2"}' 2>&1)"
+if ! printf '%s\n' "${SA_MASK_LOG}" | grep -Fq '::add-mask::pk_line_1'; then
+  echo "::error::[FAIL] SA private_key line 1 was not masked"
+  exit 1
+fi
+if ! printf '%s\n' "${SA_MASK_LOG}" | grep -Fq '::add-mask::pk_line%252'; then
+  echo "::error::[FAIL] SA private_key line 2 was not escaped and masked"
+  exit 1
+fi
+echo "[PASS] f17-mask-secret-escapes-and-masks-sa-private-key"
+
 echo "All validate.sh tests passed."

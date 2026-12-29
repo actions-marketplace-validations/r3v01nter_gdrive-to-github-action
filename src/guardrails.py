@@ -30,6 +30,10 @@ DEFAULT_MAX_UNZIP_TOTAL = 500 * 1024 * 1024  # 500 MiB
 STREAM_CHUNK = 64 * 1024  # 64 KiB streaming read/write/hash chunk
 CHUNK_BYTES = 1024 * 1024  # 1 MiB chunked secret scan window (divisible by 4 for UTF-32)
 CHUNK_OVERLAP = 1024  # overlap prevents cross-boundary misses
+BIN_CHUNK_OVERLAP = 2048  # byte overlap covers UTF-16LE/BE runs across 1 MiB boundaries
+ASCII_PRINTABLE_RUN_RE = re.compile(rb"[\x20-\x7e\t\r\n]{8,}")
+UTF16LE_PRINTABLE_RUN_RE = re.compile(rb"(?:[\x20-\x7e\t\r\n]\x00){8,}")
+UTF16BE_PRINTABLE_RUN_RE = re.compile(rb"(?:\x00[\x20-\x7e\t\r\n]){8,}")
 
 # Permanently blocked IDE, VCS, hook, and environment execution paths (cannot be overridden).
 PERMANENT_PROTECTED_NAMES = frozenset({
@@ -427,28 +431,69 @@ def detect_text_encoding(head: bytes) -> Optional[str]:
     return "utf-8"
 
 
+def _scan_text_for_hits(text: str, hits: List[str]) -> None:
+    if not text:
+        return
+    for rule_name, rx in SECRET_RULES:
+        if rule_name not in hits and rx.search(text):
+            hits.append(rule_name)
+
+
+def _scan_binary_runs(raw_buf: bytes, hits: List[str], *, include_ascii: bool) -> None:
+    """Extract ASCII and UTF-16LE/BE printable runs from raw bytes and scan for secrets."""
+    if include_ascii:
+        ascii_runs = [m.group(0).decode("ascii") for m in ASCII_PRINTABLE_RUN_RE.finditer(raw_buf)]
+        if ascii_runs:
+            _scan_text_for_hits("\n".join(ascii_runs), hits)
+    if b"\x00" in raw_buf:
+        u16le_runs = [m.group(0).decode("utf-16-le") for m in UTF16LE_PRINTABLE_RUN_RE.finditer(raw_buf)]
+        if u16le_runs:
+            _scan_text_for_hits("\n".join(u16le_runs), hits)
+        u16be_runs = [m.group(0).decode("utf-16-be") for m in UTF16BE_PRINTABLE_RUN_RE.finditer(raw_buf)]
+        if u16be_runs:
+            _scan_text_for_hits("\n".join(u16be_runs), hits)
+
+
 def scan_file_for_secrets(fp: Path) -> List[str]:
-    """Scan a file in overlapping 1 MiB chunks and return matched rule names only."""
+    """Scan a file in overlapping 1 MiB chunks and return matched rule names only.
+
+    Binary/NUL-padded files are never skipped outright: printable ASCII and
+    UTF-16LE/BE strings are extracted streaming-style and scanned with all rules.
+    Text files that contain NUL bytes later in the file (e.g. an ASCII header
+    >8 KiB followed by a UTF-16LE token) also undergo UTF-16 run scanning.
+    """
     hits: List[str] = []
     with open(fp, "rb") as fh:
         head = fh.read(8192)
         enc = detect_text_encoding(head)
-        if enc is None:
-            return hits
         fh.seek(0)
+        if enc is None:
+            raw_tail = b""
+            while True:
+                chunk = fh.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                buf = raw_tail + chunk
+                _scan_binary_runs(buf, hits, include_ascii=True)
+                raw_tail = buf[-BIN_CHUNK_OVERLAP:] if len(buf) > BIN_CHUNK_OVERLAP else buf
+            return hits
+
         decoder = codecs.getincrementaldecoder(enc)(errors="ignore")
         tail = ""
+        raw_tail = b""
         while True:
             chunk = fh.read(CHUNK_BYTES)
             if not chunk:
                 text = tail + decoder.decode(b"", final=True)
-            else:
-                text = tail + decoder.decode(chunk, final=False)
-            for rule_name, rx in SECRET_RULES:
-                if rule_name not in hits and rx.search(text):
-                    hits.append(rule_name)
-            if not chunk:
+                _scan_text_for_hits(text, hits)
                 break
+            text = tail + decoder.decode(chunk, final=False)
+            _scan_text_for_hits(text, hits)
+            if enc == "utf-8" or enc == "utf-8-sig":
+                buf = raw_tail + chunk
+                if b"\x00" in buf:
+                    _scan_binary_runs(buf, hits, include_ascii=False)
+                raw_tail = buf[-BIN_CHUNK_OVERLAP:] if len(buf) > BIN_CHUNK_OVERLAP else buf
             tail = text[-CHUNK_OVERLAP:]
     return hits
 

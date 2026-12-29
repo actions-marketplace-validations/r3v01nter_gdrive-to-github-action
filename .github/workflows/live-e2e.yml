@@ -14,6 +14,7 @@ on:
 
 jobs:
   check-secrets:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -47,14 +48,13 @@ jobs:
 
   e2e-direct:
     needs: check-secrets
-    if: ${{ needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'direct' }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'direct' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
       SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,6 +128,8 @@ jobs:
 
       - name: Clean up sandbox branch
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           err_file="$(mktemp)"
@@ -153,7 +155,7 @@ jobs:
 
   e2e-pr:
     needs: check-secrets
-    if: ${{ needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'pr' }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'pr' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -162,7 +164,6 @@ jobs:
     env:
       SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}
       PR_BRANCH: e2e/pr-${{ github.run_id }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -278,6 +279,7 @@ jobs:
       - name: Clean up sandbox PR and branches
         if: always()
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ steps.run1.outputs.pr_url }}
         run: |
           set -uo pipefail

@@ -1402,4 +1402,149 @@ if ! printf '%s' "${LBL_OUT}" | grep -q "::warning::Failed to apply label 'missi
 fi
 echo "[PASS] pr-custom-title-and-nonfatal-missing-labels"
 
+# --- 16. Red-team regressions: F-06 spoofed STAGED_COUNT, F-07 --checksum, F-08 nested .github, F-05 HEAD/mode binding, F-20 unchanged PR labels ---
+CASE_RT="$(setup_repo redteam)"
+
+# 16a. F-06: empty stage with spoofed STAGED_COUNT=1 + mirror_delete=true fails closed
+OUT_RT1="${CASE_RT}/out_rt1.txt"
+: > "${OUT_RT1}"
+if (
+  cd "${CASE_RT}/work"
+  env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 \
+    GITHUB_OUTPUT="${OUT_RT1}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] F-06 empty stage with spoofed STAGED_COUNT=1 should fail"
+  exit 1
+fi
+[ "$(get_out "${OUT_RT1}" error_code)" = "INVALID_INPUT" ]
+[ -f "${CASE_RT}/work/inbox/gdrive/keep.md" ]
+
+# 16b. F-07: same-size + same-mtime content change MUST be detected and synced (--checksum)
+cp -r "${CASE_RT}/work/inbox/gdrive/." "${CASE_RT}/stage/"
+printf 'aaaa\n' > "${CASE_RT}/work/inbox/gdrive/keep.md"
+git -C "${CASE_RT}/work" add inbox/gdrive/keep.md
+git -C "${CASE_RT}/work" commit -q -m "set keep.md to aaaa"
+git -C "${CASE_RT}/work" push -q origin main
+printf 'bbbb\n' > "${CASE_RT}/stage/keep.md"
+touch -r "${CASE_RT}/work/inbox/gdrive/keep.md" "${CASE_RT}/stage/keep.md"
+OUT_RT2="${CASE_RT}/out_rt2.txt"
+: > "${OUT_RT2}"
+(
+  cd "${CASE_RT}/work"
+  env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=4 STAGED_BYTES=25 \
+    GITHUB_OUTPUT="${OUT_RT2}" bash "${DELIVER_SH}"
+)
+[ "$(get_out "${OUT_RT2}" has_changes)" = "true" ]
+grep -qx 'bbbb' "${CASE_RT}/work/inbox/gdrive/keep.md"
+
+# 16c. F-05: advancing HEAD (even empty commit) AND changing executable bit invalidate snapshot token
+rm -f "${CASE_RT}/stage/a.md" "${CASE_RT}/stage/b.md" "${CASE_RT}/stage/测试删除.md"
+OUT_RT3P="${CASE_RT}/out_rt3p.txt"
+: > "${OUT_RT3P}"
+(
+  cd "${CASE_RT}/work"
+  env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_RT3P}" bash "${DELIVER_SH}"
+)
+RT3_TOK="$(get_out "${OUT_RT3P}" delete_snapshot_token)"
+RT3_CNT="$(printf '%s' "${RT3_TOK}" | cut -d':' -f2)"
+RT3_HASH="$(printf '%s' "${RT3_TOK}" | cut -d':' -f3)"
+
+git -C "${CASE_RT}/work" commit --allow-empty -q -m "advance HEAD"
+git -C "${CASE_RT}/work" push -q origin main
+OUT_RT3E="${CASE_RT}/out_rt3e.txt"
+: > "${OUT_RT3E}"
+if (
+  cd "${CASE_RT}/work"
+  env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${RT3_CNT}" EXPECTED_DELETE_HASH="${RT3_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_RT3E}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] F-05 advancing HEAD should invalidate snapshot token"
+  exit 1
+fi
+[ "$(get_out "${OUT_RT3E}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ -f "${CASE_RT}/work/inbox/gdrive/a.md" ]
+
+OUT_RT4P="${CASE_RT}/out_rt4p.txt"
+: > "${OUT_RT4P}"
+(
+  cd "${CASE_RT}/work"
+  env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=PREVIEW STAGED_COUNT=1 STAGED_BYTES=5 \
+    GITHUB_OUTPUT="${OUT_RT4P}" bash "${DELIVER_SH}"
+)
+RT4_TOK="$(get_out "${OUT_RT4P}" delete_snapshot_token)"
+RT4_CNT="$(printf '%s' "${RT4_TOK}" | cut -d':' -f2)"
+RT4_HASH="$(printf '%s' "${RT4_TOK}" | cut -d':' -f3)"
+
+chmod +x "${CASE_RT}/stage/keep.md"
+OUT_RT4E="${CASE_RT}/out_rt4e.txt"
+: > "${OUT_RT4E}"
+if (
+  cd "${CASE_RT}/work"
+  env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    MIRROR_DELETE=true MIRROR_DELETE_MODE=EXECUTE \
+    EXPECTED_DELETE_COUNT="${RT4_CNT}" EXPECTED_DELETE_HASH="${RT4_HASH}" \
+    STAGED_COUNT=1 STAGED_BYTES=5 GITHUB_OUTPUT="${OUT_RT4E}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] F-05 staged file mode change should invalidate snapshot token"
+  exit 1
+fi
+[ "$(get_out "${OUT_RT4E}" error_code)" = "SNAPSHOT_MISMATCH" ]
+[ -f "${CASE_RT}/work/inbox/gdrive/a.md" ]
+chmod -x "${CASE_RT}/stage/keep.md"
+
+# 16d. F-08: nested .github path is NOT excluded by anchored --exclude='/.github'
+mkdir -p "${CASE_RT}/stage/docs/.github"
+printf 'nested file\n' > "${CASE_RT}/stage/docs/.github/note.md"
+OUT_RT5="${CASE_RT}/out_rt5.txt"
+: > "${OUT_RT5}"
+(
+  cd "${CASE_RT}/work"
+  env STAGE_DIR="${CASE_RT}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=2 STAGED_BYTES=17 \
+    GITHUB_OUTPUT="${OUT_RT5}" bash "${DELIVER_SH}"
+)
+[ -f "${CASE_RT}/work/inbox/gdrive/docs/.github/note.md" ]
+git -C "${CASE_RT}/work" show HEAD:inbox/gdrive/docs/.github/note.md | grep -qx 'nested file'
+
+# 16e. F-20: PR_TREE_UNCHANGED=true still applies PR_LABELS idempotently on existing open PR
+UNCH_BIN="${CASE_RT}/unch_bin"
+UNCH_LOG="${CASE_RT}/unch_gh.log"
+mkdir -p "${UNCH_BIN}"
+: > "${UNCH_LOG}"
+cat > "${UNCH_BIN}/gh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "${UNCH_LOG}"
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "list" ]; then
+  echo "https://github.com/example/repo/pull/202"
+  exit 0
+fi
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "edit" ]; then
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${UNCH_BIN}/gh"
+OUT_RT6="${CASE_RT}/out_rt6.txt"
+: > "${OUT_RT6}"
+(
+  cd "${CASE_RT}/work"
+  env PATH="${UNCH_BIN}:${PATH}" GH_TOKEN="stub-token-for-test" \
+    PR_HEAD="sync/gdrive" PR_BASE="main" PR_COMMIT="abc1234" \
+    PR_TREE_UNCHANGED="true" PR_LABELS='["sync","keep"]' \
+    CLEAN_SUBDIR="inbox/gdrive" GITHUB_OUTPUT="${OUT_RT6}" \
+    bash "${DELIVER_SH}" --open-pr
+)
+[ "$(get_out "${OUT_RT6}" pr_url)" = "https://github.com/example/repo/pull/202" ]
+grep -q -- '--add-label sync' "${UNCH_LOG}"
+grep -q -- '--add-label keep' "${UNCH_LOG}"
+echo "[PASS] f05-f06-f07-f08-f20-redteam-regressions"
+
 echo "All deliver.sh end-to-end tests passed."

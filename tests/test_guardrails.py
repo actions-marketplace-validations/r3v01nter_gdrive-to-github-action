@@ -905,6 +905,35 @@ class GuardrailsTestSuite(unittest.TestCase):
             self.assertIn("error_code=CORRUPT_ZIP", out_file.read_text(encoding="utf-8"))
             self.assertNotIn("broken.zip", proc2.stdout + proc2.stderr)
 
+    def test_f01_binary_magic_and_nul_padded_secrets_blocked(self):
+        # Genuine binary headers stay classified as None by detect_text_encoding,
+        # yet scan_file_for_secrets extracts printable ASCII & UTF-16LE/BE runs and blocks embedded tokens.
+        cases = {
+            "png_ascii.bin": b"\x89PNG\r\n\x1a\n" + b"\x00\x01\x02\x03" + ("token=" + FAKE_GH).encode("ascii"),
+            "elf_ascii.bin": b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 16 + ("AWS=" + FAKE_AWS).encode("ascii"),
+            "nul_1000_ascii.bin": (b"\x00" * 1000) + ("token=" + FAKE_GH).encode("ascii"),
+            "header_8192_utf16le.txt": (b"A" * 8192) + ("token=" + FAKE_GH).encode("utf-16-le"),
+            "png_utf16be.bin": b"\x89PNG\r\n\x1a\n" + b"\x00" * 12 + ("token=" + FAKE_GH).encode("utf-16-be"),
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                def setup(raw: pathlib.Path, target: pathlib.Path, n=name, p=payload):
+                    (raw / n).write_bytes(p)
+
+                with self.assertRaisesRegex(guardrails.GuardrailError, "SUSPECTED_SECRET:") as ctx:
+                    self._run_case(setup)
+                self.assertEqual(ctx.exception.error_code, "SECRET_DETECTED")
+                self.assertNotIn(FAKE_GH, str(ctx.exception))
+                self.assertNotIn(FAKE_AWS, str(ctx.exception))
+
+        # Clean real PNG/ELF bytes without secrets still pass cleanly.
+        def setup_clean_bins(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "clean.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01")
+            (raw / "clean.elf").write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
+
+        res = self._run_case(setup_clean_bins)
+        self.assertEqual(res.staged_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

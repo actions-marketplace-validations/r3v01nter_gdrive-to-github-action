@@ -59,10 +59,16 @@ validate_branch_name() {
   fi
 }
 
+mask_secret() {
+  local val="$1"
+  [ -z "${val}" ] && return 0
+  local escaped
+  escaped="$(printf '%s' "${val}" | python3 -c 'import sys; s = sys.stdin.read(); print(s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))')"
+  printf '::add-mask::%s\n' "${escaped}"
+}
+
 if [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
-  if [[ "${GDRIVE_ACCESS_TOKEN}" != *$'\n'* && "${GDRIVE_ACCESS_TOKEN}" != *$'\r'* ]]; then
-    echo "::add-mask::${GDRIVE_ACCESS_TOKEN}"
-  fi
+  mask_secret "${GDRIVE_ACCESS_TOKEN}"
 fi
 
 SA_NONEMPTY=false
@@ -116,6 +122,16 @@ PYSA
     fail_with "INVALID_INPUT" "GDRIVE_SA_JSON must be a valid Google Cloud Service Account JSON object with type='service_account', client_email, and private_key."
   fi
   AUTH_MODE="service_account"
+  while IFS= read -r pk_line; do
+    [ -n "${pk_line}" ] && mask_secret "${pk_line}"
+  done < <(python3 - << 'PYMASKPK'
+import json, os
+pk = json.loads(os.environ["GDRIVE_SA_JSON"])["private_key"]
+for line in pk.splitlines():
+    if line:
+        print(line)
+PYMASKPK
+  )
 fi
 
 if [ -z "${GDRIVE_FOLDER_ID:-}" ]; then
@@ -166,9 +182,15 @@ for line in raw.splitlines():
             sys.exit(1)
         if ch == "{":
             depth += 1
+            if depth > 3:
+                sys.stderr.write(f"{label} exceeds max brace nesting depth of 3\n")
+                sys.exit(1)
             buf.append(ch)
         elif ch == "}":
-            depth = max(0, depth - 1)
+            if depth == 0:
+                sys.stderr.write(f"{label} contains unmatched closing brace '}}'\n")
+                sys.exit(1)
+            depth -= 1
             buf.append(ch)
         elif ch == "," and depth == 0:
             part = "".join(buf).strip()
@@ -177,6 +199,9 @@ for line in raw.splitlines():
             buf = []
         else:
             buf.append(ch)
+    if depth != 0:
+        sys.stderr.write(f"{label} contains unclosed opening brace '{{'\n")
+        sys.exit(1)
     tail = "".join(buf).strip()
     if tail:
         items.append(tail)
@@ -187,6 +212,9 @@ if len(items) > 100:
 for item in items:
     if len(item) > 256:
         sys.stderr.write(f"{label} rule exceeds maximum length of 256 chars\n")
+        sys.exit(1)
+    if item.startswith(("#", ";", "+ ", "- ", "! ")):
+        sys.stderr.write(f"{label} rule uses forbidden leading rclone filter modifier\n")
         sys.exit(1)
 if items:
     print(json.dumps(items, separators=(",", ":")))

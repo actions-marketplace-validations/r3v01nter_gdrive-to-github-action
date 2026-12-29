@@ -28,10 +28,16 @@ fail_with() {
   exit 1
 }
 
+mask_secret() {
+  local val="$1"
+  [ -z "${val}" ] && return 0
+  local escaped
+  escaped="$(printf '%s' "${val}" | python3 -c 'import sys; s = sys.stdin.read(); print(s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))')"
+  printf '::add-mask::%s\n' "${escaped}"
+}
+
 if [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
-  if [[ "${GDRIVE_ACCESS_TOKEN}" != *$'\n'* && "${GDRIVE_ACCESS_TOKEN}" != *$'\r'* ]]; then
-    echo "::add-mask::${GDRIVE_ACCESS_TOKEN}"
-  fi
+  mask_secret "${GDRIVE_ACCESS_TOKEN}"
 fi
 
 if [ -z "${RUNNER_TEMP:-}" ]; then
@@ -75,18 +81,19 @@ else
   fail_with "INVALID_INPUT" "Unsupported auth_mode='${RESOLVED_AUTH_MODE}'."
 fi
 
-SA_FILE="${RUNNER_TEMP}/gdrive-sa.json"
-RCLONE_CONF="${RUNNER_TEMP}/rclone.conf"
-FILTER_FILE="${RUNNER_TEMP}/rclone-filter.txt"
+PULL_TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/gdrive-pull.XXXXXX")"
+chmod 700 "${PULL_TMP_DIR}"
+SA_FILE="${PULL_TMP_DIR}/gdrive-sa.json"
+RCLONE_CONF="${PULL_TMP_DIR}/rclone.conf"
+FILTER_FILE="${PULL_TMP_DIR}/rclone-filter.txt"
 RCLONE_DL="${RUNNER_TEMP}/rclone-dl"
 RCLONE_BIN_DIR="${RUNNER_TEMP}/rclone-bin"
 RCLONE_BIN="${RCLONE_BIN_DIR}/rclone"
 RAW_DIR="${RUNNER_TEMP}/gdrive_raw"
-LSF_FILE="${RUNNER_TEMP}/gdrive_lsf.txt"
+LSF_FILE="${PULL_TMP_DIR}/gdrive_lsf.txt"
 
 cleanup() {
-  rm -f "${SA_FILE}" "${RCLONE_CONF}" "${FILTER_FILE}" "${LSF_FILE}"
-  rm -rf "${RCLONE_DL}"
+  rm -rf "${PULL_TMP_DIR}" "${RCLONE_DL}"
 }
 trap cleanup EXIT
 
@@ -140,50 +147,65 @@ if [ -n "${CLEAN_TEAM_DRIVE_ID}" ] && ! printf '%s' "${CLEAN_TEAM_DRIVE_ID}" | g
   fail_with "INVALID_INPUT" "Invalid TEAM_DRIVE_ID format (expected 8-128 URL-safe chars)."
 fi
 
-# Ensure credential files are owner-only from creation (0600)
-(
-  umask 077
-  if [ "${RESOLVED_AUTH_MODE}" = "service_account" ]; then
-    printf '%s' "${GDRIVE_SA_JSON}" > "${SA_FILE}"
-    chmod 600 "${SA_FILE}"
+# Mask service account private_key lines before writing any files.
+if [ "${RESOLVED_AUTH_MODE}" = "service_account" ]; then
+  while IFS= read -r pk_line; do
+    [ -n "${pk_line}" ] && mask_secret "${pk_line}"
+  done < <(python3 - << 'PYMASKPK'
+import json, os, sys
+try:
+    data = json.loads(os.environ["GDRIVE_SA_JSON"])
+    pk = data.get("private_key", "")
+    if isinstance(pk, str):
+        for line in pk.splitlines():
+            if line:
+                print(line)
+except Exception:
+    sys.exit(0)
+PYMASKPK
+  )
+fi
 
-    cat > "${RCLONE_CONF}" <<EOF
-[gdrive_outbox]
-type = drive
-scope = drive.readonly
-service_account_file = ${SA_FILE}
-root_folder_id = ${CLEAN_FOLDER_ID}
-EOF
-  else
-    TOKEN_JSON="$(python3 - << 'PYTOKCFG'
+# Create credential files atomically with O_EXCL | O_NOFOLLOW and 0600 inside the exclusive PULL_TMP_DIR.
+python3 - "${RESOLVED_AUTH_MODE}" "${SA_FILE}" "${RCLONE_CONF}" "${CLEAN_FOLDER_ID}" "${CLEAN_TEAM_DRIVE_ID}" << 'PYCRED'
 import datetime
 import json
 import os
 import sys
 
-tok = os.environ["GDRIVE_ACCESS_TOKEN"]
-if len(tok) < 20 or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ('"', "\\") for ch in tok):
-    sys.exit(1)
-expiry = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%SZ")
-sys.stdout.write(json.dumps({"access_token": tok, "token_type": "Bearer", "expiry": expiry}, separators=(",", ":")))
-PYTOKCFG
-    )" || {
-      echo "::error::Invalid GDRIVE_ACCESS_TOKEN format." >&2
-      exit 1
-    }
-    cat > "${RCLONE_CONF}" <<EOF
-[gdrive_outbox]
-type = drive
-scope = drive.readonly
-token = ${TOKEN_JSON}
-root_folder_id = ${CLEAN_FOLDER_ID}
-EOF
-  fi
-  if [ -n "${CLEAN_TEAM_DRIVE_ID}" ]; then
-    printf 'team_drive = %s\n' "${CLEAN_TEAM_DRIVE_ID}" >> "${RCLONE_CONF}"
-  fi
-  chmod 600 "${RCLONE_CONF}"
-)
+auth_mode, sa_path, conf_path, folder_id, team_drive_id = sys.argv[1:6]
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+
+def write_secret_file(path: str, content: str) -> None:
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+
+lines = [
+    "[gdrive_outbox]",
+    "type = drive",
+    "scope = drive.readonly",
+]
+if auth_mode == "service_account":
+    sa_json = os.environ["GDRIVE_SA_JSON"]
+    write_secret_file(sa_path, sa_json)
+    lines.append(f"service_account_file = {sa_path}")
+else:
+    tok = os.environ["GDRIVE_ACCESS_TOKEN"]
+    if len(tok) < 20 or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ('"', "\\") for ch in tok):
+        sys.stderr.write("::error::Invalid GDRIVE_ACCESS_TOKEN format.\n")
+        sys.exit(1)
+    expiry = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tok_json = json.dumps({"access_token": tok, "token_type": "Bearer", "expiry": expiry}, separators=(",", ":"))
+    lines.append(f"token = {tok_json}")
+
+lines.append(f"root_folder_id = {folder_id}")
+if team_drive_id:
+    lines.append(f"team_drive = {team_drive_id}")
+write_secret_file(conf_path, "\n".join(lines) + "\n")
+PYCRED
 
 rm -rf "${RAW_DIR}"
 mkdir -p "${RAW_DIR}"
@@ -238,12 +260,17 @@ excludes = load_list("EXCLUDE_PATTERNS")
 for p in includes + excludes:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p):
         sys.exit(3)
+    if p.startswith(("#", ";", "+ ", "- ", "! ")):
+        sys.exit(4)
 
 if not includes and not excludes:
     print("false")
     sys.exit(0)
 
-fd = os.open(filter_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+fd = os.open(filter_path, flags, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as fh:
     for pat in excludes:
         fh.write(f"- {pat}\n")

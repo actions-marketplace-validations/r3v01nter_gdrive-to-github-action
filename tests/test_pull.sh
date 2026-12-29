@@ -190,6 +190,10 @@ assert_creds_cleaned() {
     echo "::error::[FAIL] ${case_name}: temporary credential, filter, or lsf files were not cleaned up by trap EXIT"
     exit 1
   fi
+  if [ -n "$(find "${rt}" -maxdepth 1 -name 'gdrive-pull.*' -print -quit)" ]; then
+    echo "::error::[FAIL] ${case_name}: exclusive gdrive-pull.* temp directory was not cleaned up"
+    exit 1
+  fi
 }
 
 # 1. export_google_docs=false passes --drive-skip-gdocs, --fast-list, and cleans credentials
@@ -424,5 +428,31 @@ for sub in "^size " "^lsf " "^copy "; do
 done
 assert_creds_cleaned "filters"
 echo "[PASS] pull-filter-from-order-0600-and-cleanup"
+
+# 9. F-09: pre-planted rclone.conf symlink in RUNNER_TEMP cannot hijack credential writes
+SYM_RT="${TMP_ROOT}/symlink_hijack"
+mkdir -p "${SYM_RT}"
+VICTIM="${SYM_RT}/victim.txt"
+printf 'UNTOUCHED_VICTIM\n' > "${VICTIM}"
+ln -s "${VICTIM}" "${SYM_RT}/rclone.conf"
+: > "${SYM_RT}/rclone.log"
+: > "${SYM_RT}/gh_out.txt"
+env \
+  PATH="${FAKE_BIN}:${PATH}" \
+  RUNNER_TEMP="${SYM_RT}" \
+  GITHUB_OUTPUT="${SYM_RT}/gh_out.txt" \
+  GDRIVE_SA_JSON="${VALID_SA}" \
+  GDRIVE_FOLDER_ID="1AbCdEfGhIjKlMnOpQrStUvWxYz" \
+  FAKE_RCLONE_LOG="${SYM_RT}/rclone.log" \
+  bash "${PULL_SH}" >/dev/null 2>&1
+if [ "$(cat "${VICTIM}")" != "UNTOUCHED_VICTIM" ]; then
+  echo "::error::[FAIL] pre-planted rclone.conf symlink hijacked victim file!"
+  exit 1
+fi
+if [ -n "$(find "${SYM_RT}" -maxdepth 1 -name 'gdrive-pull.*' -print -quit)" ]; then
+  echo "::error::[FAIL] symlink_hijack left gdrive-pull.* directory behind"
+  exit 1
+fi
+echo "[PASS] pull-f09-symlink-hijack-immune"
 
 echo "All pull.sh offline tests passed."

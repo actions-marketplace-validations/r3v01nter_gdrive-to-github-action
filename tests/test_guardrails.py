@@ -1736,8 +1736,8 @@ class GuardrailsTestSuite(unittest.TestCase):
             self._run_case(setup_nest_orph)
         self.assertEqual(ctx6.exception.error_code, "CORRUPT_ZIP")
 
-        # 7. Legitimate Data Descriptor ZIPs (16B signed, 12B unsigned, 24B ZIP64 signed) pass on both .zip and .docx
-        for dd_mode, use_z64 in (("sig16", False), ("unsig12", False), ("sig24", True)):
+        # 7. Legitimate Data Descriptor ZIPs (16B signed, 12B unsigned, 24B ZIP64 signed, 20B ZIP64 unsigned) pass on both .zip and .docx
+        for dd_mode, use_z64 in (("sig16", False), ("unsig12", False), ("sig24", True), ("unsig20", True)):
             clean_lfh, clean_cd, *_ = _make_entry(
                 "word/document.xml", b"<w:t>valid dd</w:t>", use_dd=True, dd_mode=dd_mode, zip64_ver=use_z64
             )
@@ -1775,6 +1775,195 @@ class GuardrailsTestSuite(unittest.TestCase):
         with self.assertRaises(guardrails.GuardrailError) as ctx8b:
             self._run_case(setup_spoof_fn)
         self.assertEqual(ctx8b.exception.error_code, "CORRUPT_ZIP")
+
+    def test_task24_zip_file_metadata_tlv_and_comment_secret_scanning(self):
+        def _tlv(hdr_id: int, payload: bytes) -> bytes:
+            return struct.pack("<HH", hdr_id, len(payload)) + payload
+
+        def _build_meta_zip(
+            entries: list[tuple[str, bytes, bytes, bytes, bytes]],
+            *,
+            zip64: bool = False,
+            z64_ext_data: bytes = b"",
+            archive_comment: bytes = b"",
+        ) -> bytes:
+            """Build a ZIP where each entry is (name, data, lfh_extra, cd_extra, cd_comment)."""
+            local_buf = bytearray()
+            cd_buf = bytearray()
+            for name, data, lfh_extra, cd_extra, cd_comment in entries:
+                fn = name.encode("utf-8")
+                crc = zlib.crc32(data) & 0xFFFFFFFF
+                ver = 45 if zip64 else 20
+                flags = 0x800
+                rel_off = len(local_buf)
+                local_buf += struct.pack(
+                    "<IHHHHHIIIHH",
+                    0x04034B50, ver, flags, 0, 0, 0, crc, len(data), len(data), len(fn), len(lfh_extra),
+                ) + fn + lfh_extra + data
+                cd_buf += struct.pack(
+                    "<IHHHHHHIIIHHHHHII",
+                    0x02014B50, ver, ver, flags, 0, 0, 0, crc, len(data), len(data),
+                    len(fn), len(cd_extra), len(cd_comment), 0, 0, 0, rel_off,
+                ) + fn + cd_extra + cd_comment
+            cd_start = len(local_buf)
+            cd_bytes = bytes(cd_buf)
+            if zip64:
+                eocd64_off = cd_start + len(cd_bytes)
+                rec_size = 44 + len(z64_ext_data)
+                eocd64 = struct.pack(
+                    "<IQHHIIQQQQ",
+                    0x06064B50, rec_size, 45, 45, 0, 0,
+                    len(entries), len(entries), len(cd_bytes), cd_start,
+                ) + z64_ext_data
+                loc64 = struct.pack("<IIQI", 0x07064B50, 0, eocd64_off, 1)
+                eocd = struct.pack(
+                    "<IHHHHIIH",
+                    0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, len(archive_comment),
+                )
+                return bytes(local_buf) + cd_bytes + eocd64 + loc64 + eocd + archive_comment
+            eocd = struct.pack(
+                "<IHHHHIIH",
+                0x06054B50, 0, 0, len(entries), len(entries), len(cd_bytes), cd_start, len(archive_comment),
+            )
+            return bytes(local_buf) + cd_bytes + eocd + archive_comment
+
+        secret_bytes = ("tok=" + FAKE_GH).encode("utf-8")
+        xml_by_ext = (
+            (".docx", "word/document.xml"),
+            (".xlsx", "xl/worksheets/sheet1.xml"),
+            (".pptx", "ppt/slides/slide1.xml"),
+        )
+
+        # 1. Clean body + FAKE_GH in ZipInfo.comment (member comment) across .docx/.xlsx/.pptx
+        for ext, xml_path in xml_by_ext:
+            with self.subTest(member_comment_secret=ext):
+                blob = _build_meta_zip([(xml_path, b"<t>safe</t>", b"", b"", secret_bytes)])
+                def setup_mc(raw: pathlib.Path, target: pathlib.Path, e=ext, b=blob):
+                    (raw / f"mc{e}").write_bytes(b)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_mc:
+                    self._run_case(setup_mc)
+                self.assertEqual(ctx_mc.exception.error_code, "SECRET_DETECTED")
+                self.assertNotIn(FAKE_GH, str(ctx_mc.exception))
+
+        # 2. Clean body + FAKE_GH in ZipInfo.extra (unknown TLV 0x9999) across .docx/.xlsx/.pptx
+        cd_secret_tlv = _tlv(0x9999, secret_bytes)
+        for ext, xml_path in xml_by_ext:
+            with self.subTest(cd_extra_secret=ext):
+                blob = _build_meta_zip([(xml_path, b"<t>safe</t>", b"", cd_secret_tlv, b"")])
+                def setup_ce(raw: pathlib.Path, target: pathlib.Path, e=ext, b=blob):
+                    (raw / f"ce{e}").write_bytes(b)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_ce:
+                    self._run_case(setup_ce)
+                self.assertEqual(ctx_ce.exception.error_code, "SECRET_DETECTED")
+                self.assertNotIn(FAKE_GH, str(ctx_ce.exception))
+
+        # 3. Clean body, empty cd_extra & cd_comment, FAKE_GH ONLY in LFH Extra Field (TLV 0x8888)
+        lfh_secret_tlv = _tlv(0x8888, secret_bytes)
+        for ext, xml_path in xml_by_ext:
+            with self.subTest(lfh_only_extra_secret=ext):
+                blob = _build_meta_zip([(xml_path, b"<t>safe</t>", lfh_secret_tlv, b"", b"")])
+                def setup_le(raw: pathlib.Path, target: pathlib.Path, e=ext, b=blob):
+                    (raw / f"le{e}").write_bytes(b)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_le:
+                    self._run_case(setup_le)
+                self.assertEqual(ctx_le.exception.error_code, "SECRET_DETECTED")
+                self.assertNotIn(FAKE_GH, str(ctx_le.exception))
+
+        # 4. Clean body + FAKE_GH in ZIP64 EOCD extensible data sector (rec_size > 44)
+        z64_ext_blob = _build_meta_zip(
+            [("word/document.xml", b"<t>safe</t>", b"", b"", b"")],
+            zip64=True,
+            z64_ext_data=secret_bytes,
+        )
+        def setup_z64_ext(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "z64_ext.docx").write_bytes(z64_ext_blob)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_z64e:
+            self._run_case(setup_z64_ext)
+        self.assertEqual(ctx_z64e.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_z64e.exception))
+
+        # 5. Clean body + FAKE_GH in member filename
+        fname_blob = _build_meta_zip([(f"word/{FAKE_GH}.xml", b"<t>safe</t>", b"", b"", b"")])
+        def setup_fname(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "fname_sec.docx").write_bytes(fname_blob)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_fn:
+            self._run_case(setup_fname)
+        self.assertEqual(ctx_fn.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_fn.exception))
+
+        # 6. gzip.compress(secret_bytes) inside ZipInfo.extra TLV 0x9999 -> SECRET_DETECTED
+        gz_secret_tlv = _tlv(0x9999, gzip.compress(secret_bytes))
+        gz_blob = _build_meta_zip([("word/document.xml", b"<t>safe</t>", b"", gz_secret_tlv, b"")])
+        def setup_gz_tlv(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "gz_tlv.docx").write_bytes(gz_blob)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_gz:
+            self._run_case(setup_gz_tlv)
+        self.assertEqual(ctx_gz.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_gz.exception))
+
+        # 6b. Embedded valid secret ZIP inside ZipInfo.extra TLV 0x9999 -> SECRET_DETECTED (not masked by CORRUPT_ZIP)
+        inner_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(inner_zip_buf, "w", zipfile.ZIP_DEFLATED) as izf:
+            izf.writestr("leak.txt", secret_bytes)
+        zip_tlv_blob = _build_meta_zip(
+            [("word/document.xml", b"<t>safe</t>", b"", _tlv(0x9999, inner_zip_buf.getvalue()), b"")]
+        )
+        def setup_zip_tlv(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "zip_tlv.docx").write_bytes(zip_tlv_blob)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_zt:
+            self._run_case(setup_zip_tlv)
+        self.assertEqual(ctx_zt.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_zt.exception))
+
+        # 7. UTF-16LE + zero-width obfuscated token AND JSON high-entropy password in member comment / LFH extra
+        zw_utf16_tok = ("tok=" + FAKE_GH[:4] + "\u200b" + FAKE_GH[4:]).encode("utf-16-le")
+        synth_pw = "".join(["Kx9!", "mQ2#", "vL7$", "pR4@", "nT8"])
+        json_pw = json.dumps({"password": synth_pw}).encode("utf-8")
+        for label, entry in (
+            ("comment_utf16_zw", ("word/document.xml", b"<t>safe</t>", b"", b"", zw_utf16_tok)),
+            ("lfh_utf16_zw", ("word/document.xml", b"<t>safe</t>", _tlv(0x8888, zw_utf16_tok), b"", b"")),
+            ("comment_json_pw", ("word/document.xml", b"<t>safe</t>", b"", b"", json_pw)),
+            ("lfh_json_pw", ("word/document.xml", b"<t>safe</t>", _tlv(0x8888, json_pw), b"", b"")),
+        ):
+            with self.subTest(meta_rule_parity=label):
+                blob = _build_meta_zip([entry])
+                def setup_mrp(raw: pathlib.Path, target: pathlib.Path, b=blob):
+                    (raw / "mrp.docx").write_bytes(b)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_mrp:
+                    self._run_case(setup_mrp)
+                self.assertEqual(ctx_mrp.exception.error_code, "SECRET_DETECTED")
+                self.assertNotIn(FAKE_GH, str(ctx_mrp.exception))
+                self.assertNotIn(synth_pw, str(ctx_mrp.exception))
+
+        # 8. Truncated/malformed Extra Field TLV -> CORRUPT_ZIP (both CD and LFH, payload overflow and <4B stub)
+        trunc_payload_tlv = struct.pack("<HH", 0x9999, 20) + b"12345"
+        trunc_hdr_tlv = b"\x99\x99"
+        for label, lfh_ex, cd_ex in (
+            ("cd_payload_overflow", b"", trunc_payload_tlv),
+            ("lfh_payload_overflow", trunc_payload_tlv, b""),
+            ("cd_short_header", b"", trunc_hdr_tlv),
+            ("lfh_short_header", trunc_hdr_tlv, b""),
+        ):
+            with self.subTest(malformed_tlv=label):
+                blob = _build_meta_zip([("word/document.xml", b"<t>safe</t>", lfh_ex, cd_ex, b"")])
+                def setup_bad_tlv(raw: pathlib.Path, target: pathlib.Path, b=blob):
+                    (raw / "bad_tlv.docx").write_bytes(b)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_bt:
+                    self._run_case(setup_bad_tlv)
+                self.assertEqual(ctx_bt.exception.error_code, "CORRUPT_ZIP")
+
+        # 9. Benign unknown TLV 0x9999 + benign LFH extra 0x5455 timestamp + benign member comment -> clean pass
+        benign_cd_extra = _tlv(0x9999, b"benign-meta-v1")
+        benign_lfh_extra = _tlv(0x5455, struct.pack("<BI", 1, 1700000000))
+        benign_comment = b"Author note: draft 1"
+        for ext, xml_path in xml_by_ext:
+            with self.subTest(benign_meta=ext):
+                blob = _build_meta_zip(
+                    [(xml_path, b"<t>safe</t>", benign_lfh_extra, benign_cd_extra, benign_comment)]
+                )
+                def setup_ok_meta(raw: pathlib.Path, target: pathlib.Path, e=ext, b=blob):
+                    (raw / f"ok_meta{e}").write_bytes(b)
+                self.assertEqual(self._run_case(setup_ok_meta).staged_count, 1)
 
 
 if __name__ == "__main__":

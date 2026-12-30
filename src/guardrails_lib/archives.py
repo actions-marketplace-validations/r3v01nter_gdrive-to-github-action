@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import io
 import lzma
 import os
 import re
@@ -46,7 +47,7 @@ from .paths import (
     is_build_config_path,
     register_staged_path,
 )
-from .secrets import check_deadline, scan_binary_runs, scan_fileobj_for_secrets
+from .secrets import check_deadline, scan_binary_runs, scan_fileobj_for_secrets, scan_text_for_hits
 
 
 @dataclass
@@ -165,6 +166,29 @@ def _stream_contains_any(fh: IO[bytes], end_offset: int, needles: Tuple[bytes, .
                 return True
         tail = buf[-_ZIP_SNIFF_OVERLAP:] if len(buf) > _ZIP_SNIFF_OVERLAP else buf
     return False
+
+
+def _parse_extra_tlv(extra: bytes, zip_disp: str) -> List[Tuple[int, bytes]]:
+    """Strictly parse ZIP Extra Field TLV records per PKWARE APPNOTE 4.5."""
+    records: List[Tuple[int, bytes]] = []
+    idx = 0
+    end = len(extra)
+    while idx < end:
+        if idx + 4 > end:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): truncated extra field TLV header.",
+                error_code="CORRUPT_ZIP",
+            )
+        hdr_id, data_size = struct.unpack_from("<HH", extra, idx)
+        idx += 4
+        if idx + data_size > end:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): extra field TLV payload overflows bounds.",
+                error_code="CORRUPT_ZIP",
+            )
+        records.append((hdr_id, extra[idx : idx + data_size]))
+        idx += data_size
+    return records
 
 
 def _parse_zip64_extra(
@@ -310,6 +334,8 @@ def _preflight_zip_fileobj(
     *,
     allow_sfx: bool = True,
     deadline: Optional[float] = None,
+    metadata_blobs: Optional[List[bytes]] = None,
+    metadata_raw_extras: Optional[List[Tuple[bytes, List[bytes]]]] = None,
 ) -> int:
     """Strictly validate EOCD uniqueness, ZIP64 consistency, prefix cleanliness, LFH<->CD parity, and tight span coverage.
 
@@ -356,11 +382,14 @@ def _preflight_zip_fileobj(
         )
 
     pos, eocd_abs, disk_num, cd_disk, disk_entries, total_entries, cd_size, cd_offset, _comment_len = valid_candidates[0]
-    if b"PK\x05\x06" in tail[pos + 22 :]:
+    eocd_comment = tail[pos + 22 :]
+    if b"PK\x05\x06" in eocd_comment:
         raise GuardrailError(
             f"Blocked invalid/corrupt zip archive ({zip_disp}): embedded EOCD signature in ZIP comment.",
             error_code="CORRUPT_ZIP",
         )
+    if metadata_blobs is not None and eocd_comment:
+        metadata_blobs.append(eocd_comment)
 
     needs_zip64 = (
         disk_num == 0xFFFF
@@ -392,6 +421,7 @@ def _preflight_zip_fileobj(
             )
         rec = b""
         eocd64_abs = -1
+        z64_rec_size = 0
         for cand_abs in (eocd64_off, eocd64_loc_abs - 56):
             if 0 <= cand_abs <= eocd64_loc_abs - 56:
                 probe = _read_at(fh, cand_abs, 56)
@@ -400,12 +430,17 @@ def _preflight_zip_fileobj(
                     if rec_size >= 44 and cand_abs + 12 + rec_size == eocd64_loc_abs:
                         rec = probe
                         eocd64_abs = cand_abs
+                        z64_rec_size = rec_size
                         break
         if not rec:
             raise GuardrailError(
                 f"Blocked invalid/corrupt zip archive ({zip_disp}): invalid ZIP64 EOCD record.",
                 error_code="CORRUPT_ZIP",
             )
+        if metadata_blobs is not None and z64_rec_size > 44:
+            z64_ext = _read_at(fh, eocd64_abs + 56, eocd64_loc_abs - (eocd64_abs + 56))
+            if z64_ext:
+                metadata_blobs.append(z64_ext)
         z64_disk, z64_cd_disk = struct.unpack_from("<II", rec, 16)
         z64_disk_entries, z64_total_entries, z64_cd_size, z64_cd_offset = struct.unpack_from("<QQQQ", rec, 24)
         if z64_disk != 0 or z64_cd_disk != 0 or z64_disk_entries != z64_total_entries:
@@ -490,6 +525,20 @@ def _preflight_zip_fileobj(
             )
         cd_fname = _read_at(fh, cur_pos + 46, fname_len) if fname_len else b""
         cd_extra = _read_at(fh, cur_pos + 46 + fname_len, extra_len) if extra_len else b""
+        cd_comment = _read_at(fh, cur_pos + 46 + fname_len + extra_len, cmt_len) if cmt_len else b""
+        cd_tlvs = _parse_extra_tlv(cd_extra, zip_disp)
+        if metadata_blobs is not None:
+            if cd_fname:
+                metadata_blobs.append(cd_fname)
+            cd_tlv_payloads = [payload for _hdr_id, payload in cd_tlvs if payload]
+            metadata_blobs.extend(cd_tlv_payloads)
+            if cd_extra:
+                if metadata_raw_extras is not None:
+                    metadata_raw_extras.append((cd_extra, cd_tlv_payloads))
+                else:
+                    metadata_blobs.append(cd_extra)
+            if cd_comment:
+                metadata_blobs.append(cd_comment)
         cd_uncomp_size, cd_comp_size, local_off, cd_has_z64 = _parse_zip64_extra(
             cd_extra, cd_uncomp32, cd_comp32, local_off32
         )
@@ -537,12 +586,20 @@ def _preflight_zip_fileobj(
                 f"Blocked invalid/corrupt zip archive ({zip_disp}): local header filename mismatch central directory.",
                 error_code="CORRUPT_ZIP",
             )
+        lfh_extra = _read_at(fh, local_abs + 30 + lfh_fname_len, lfh_extra_len) if lfh_extra_len else b""
+        lfh_tlvs = _parse_extra_tlv(lfh_extra, zip_disp)
+        if metadata_blobs is not None and lfh_extra:
+            lfh_tlv_payloads = [payload for _hdr_id, payload in lfh_tlvs if payload]
+            metadata_blobs.extend(lfh_tlv_payloads)
+            if metadata_raw_extras is not None:
+                metadata_raw_extras.append((lfh_extra, lfh_tlv_payloads))
+            else:
+                metadata_blobs.append(lfh_extra)
 
         if (cd_flags & 0x08) == 0:
             lfh_uncomp_size = lfh_uncomp32
             lfh_comp_size = lfh_comp32
             if lfh_uncomp32 == 0xFFFFFFFF or lfh_comp32 == 0xFFFFFFFF:
-                lfh_extra = _read_at(fh, local_abs + 30 + lfh_fname_len, lfh_extra_len) if lfh_extra_len else b""
                 lfh_uncomp_size, lfh_comp_size, _unused, lfh_has_z64 = _parse_zip64_extra(
                     lfh_extra, lfh_uncomp32, lfh_comp32, None
                 )
@@ -722,6 +779,68 @@ def _inspect_member_stream(
         spool.close()
 
 
+def _scan_metadata_bytes(
+    raw: bytes,
+    rel_disp: str,
+    hits: List[str],
+    *,
+    depth: int,
+    max_single_bytes: int,
+    budget: ScanBudget,
+    check_containers: bool = True,
+) -> bool:
+    """Scan ZIP metadata bytes with full text/binary/unsupported-archive rules and optional container recursion.
+
+    Returns True if ``raw`` was recognized and recursively scanned as an embedded ZIP container.
+    """
+    if not raw:
+        return False
+    budget.consume_bytes(len(raw), rel_disp)
+    if contains_unsupported_archive_magic(raw):
+        raise GuardrailError(
+            f"[UNSUPPORTED_ARCHIVE] Blocked unsupported archive inside container metadata: {rel_disp}",
+            error_code="UNSUPPORTED_ARCHIVE",
+        )
+    scan_binary_runs(raw, hits, include_ascii=True, deadline=budget.deadline)
+    scan_text_for_hits(raw.decode("utf-8", errors="ignore"), hits, deadline=budget.deadline)
+    if check_containers and len(raw) >= 12:
+        if is_zip_like_fileobj(io.BytesIO(raw), deadline=budget.deadline):
+            if depth >= MAX_CONTAINER_DEPTH:
+                raise GuardrailError(
+                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                    error_code="DISGUISED_ARCHIVE",
+                )
+            nested_hits = _scan_office_zip_fileobj(
+                io.BytesIO(raw),
+                rel_disp,
+                depth=depth + 1,
+                max_single_bytes=max_single_bytes,
+                budget=budget,
+            )
+            for h in nested_hits:
+                if h not in hits:
+                    hits.append(h)
+            return True
+        if raw.startswith(GZIP_MAGIC) and is_gzip_archive(raw):
+            if depth >= MAX_CONTAINER_DEPTH:
+                raise GuardrailError(
+                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                    error_code="DISGUISED_ARCHIVE",
+                )
+            nested_hits = _scan_tar_or_gzip_fileobj(
+                io.BytesIO(raw),
+                rel_disp,
+                is_tar=False,
+                depth=depth + 1,
+                max_single_bytes=max_single_bytes,
+                budget=budget,
+            )
+            for h in nested_hits:
+                if h not in hits:
+                    hits.append(h)
+    return False
+
+
 def _scan_office_zip_fileobj(
     fh: IO[bytes],
     rel_disp: str,
@@ -735,8 +854,54 @@ def _scan_office_zip_fileobj(
             f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
             error_code="DISGUISED_ARCHIVE",
         )
-    expected_entries = _preflight_zip_fileobj(fh, budget.max_entries, rel_disp, allow_sfx=False, deadline=budget.deadline)
+    metadata_blobs: List[bytes] = []
+    metadata_raw_extras: List[Tuple[bytes, List[bytes]]] = []
+    expected_entries = _preflight_zip_fileobj(
+        fh,
+        budget.max_entries,
+        rel_disp,
+        allow_sfx=False,
+        deadline=budget.deadline,
+        metadata_blobs=metadata_blobs,
+        metadata_raw_extras=metadata_raw_extras,
+    )
     hits: List[str] = []
+    seen_blobs: set[bytes] = set()
+    zip_tlv_payloads: set[bytes] = set()
+    for blob in metadata_blobs:
+        if not blob:
+            continue
+        if blob in seen_blobs:
+            budget.consume_bytes(len(blob), rel_disp)
+            continue
+        seen_blobs.add(blob)
+        if _scan_metadata_bytes(
+            blob,
+            rel_disp,
+            hits,
+            depth=depth,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        ):
+            zip_tlv_payloads.add(blob)
+    for raw_extra, tlv_payloads in metadata_raw_extras:
+        if not raw_extra:
+            continue
+        if raw_extra in seen_blobs:
+            budget.consume_bytes(len(raw_extra), rel_disp)
+            continue
+        seen_blobs.add(raw_extra)
+        # Skip redundant container check on the TLV wrapper when a TLV payload already passed ZIP recursion;
+        # raw cross-TLV magic/secret/binary scans always execute.
+        _scan_metadata_bytes(
+            raw_extra,
+            rel_disp,
+            hits,
+            depth=depth,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+            check_containers=not any(p in zip_tlv_payloads for p in tlv_payloads),
+        )
     try:
         with zipfile.ZipFile(fh, "r") as zf:
             infos = zf.infolist()
@@ -745,8 +910,16 @@ def _scan_office_zip_fileobj(
                     f"Blocked invalid/corrupt zip archive ({rel_disp}): zipfile entry count mismatch ({len(infos)} != {expected_entries}).",
                     error_code="CORRUPT_ZIP",
                 )
-            if zf.comment:
-                scan_binary_runs(zf.comment, hits, include_ascii=True, deadline=budget.deadline)
+            if zf.comment and zf.comment not in seen_blobs:
+                seen_blobs.add(zf.comment)
+                _scan_metadata_bytes(
+                    zf.comment,
+                    rel_disp,
+                    hits,
+                    depth=depth,
+                    max_single_bytes=max_single_bytes,
+                    budget=budget,
+                )
             for info in infos:
                 check_deadline(budget.deadline)
                 budget.consume_entry(rel_disp)

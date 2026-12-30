@@ -297,7 +297,16 @@ git -C "${RACE_CLONE}" config user.email "racer@example.com"
 cat > "${RACE_BIN}/git" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "\${1:-}" = "push" ]; then
+args=("\$@")
+i=0
+while [ "\${i}" -lt "\${#args[@]}" ]; do
+  case "\${args[\$i]}" in
+    -c) i=\$((i + 2)) ;;
+    --literal-pathspecs) i=\$((i + 1)) ;;
+    *) break ;;
+  esac
+done
+if [ "\${args[\$i]:-}" = "push" ]; then
   count="\$(cat "${RACE_PUSH_COUNT}")"
   count=\$((count + 1))
   printf '%s\n' "\${count}" > "${RACE_PUSH_COUNT}"
@@ -357,7 +366,16 @@ git -C "${CONFLICT_CLONE}" push -q origin main
 cat > "${CONFLICT_BIN}/git" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "\${1:-}" = "push" ]; then
+args=("\$@")
+i=0
+while [ "\${i}" -lt "\${#args[@]}" ]; do
+  case "\${args[\$i]}" in
+    -c) i=\$((i + 2)) ;;
+    --literal-pathspecs) i=\$((i + 1)) ;;
+    *) break ;;
+  esac
+done
+if [ "\${args[\$i]:-}" = "push" ]; then
   count="\$(cat "${CONFLICT_PUSH_COUNT}")"
   count=\$((count + 1))
   printf '%s\n' "\${count}" > "${CONFLICT_PUSH_COUNT}"
@@ -785,7 +803,16 @@ printf '0\n' > "${PERM_COUNT}"
 cat > "${PERM_BIN}/git" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "\${1:-}" = "push" ]; then
+args=("\$@")
+i=0
+while [ "\${i}" -lt "\${#args[@]}" ]; do
+  case "\${args[\$i]}" in
+    -c) i=\$((i + 2)) ;;
+    --literal-pathspecs) i=\$((i + 1)) ;;
+    *) break ;;
+  esac
+done
+if [ "\${args[\$i]:-}" = "push" ]; then
   c="\$(cat "${PERM_COUNT}")"
   c=\$((c + 1))
   printf '%s\n' "\${c}" > "${PERM_COUNT}"
@@ -832,11 +859,20 @@ FAKE_PAT="stub_pat_value_for_askpass_test"
 cat > "${AUTH_BIN}/git" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "\${1:-}" = "remote" ] && [ "\${2:-}" = "get-url" ]; then
+args=("\$@")
+i=0
+while [ "\${i}" -lt "\${#args[@]}" ]; do
+  case "\${args[\$i]}" in
+    -c) i=\$((i + 2)) ;;
+    --literal-pathspecs) i=\$((i + 1)) ;;
+    *) break ;;
+  esac
+done
+if [ "\${args[\$i]:-}" = "remote" ] && [ "\${args[\$((i + 1))]:-}" = "get-url" ]; then
   echo "https://github.com/example/private-repo.git"
   exit 0
 fi
-if [ "\${1:-}" = "-c" ]; then
+if printf '%s' "\$*" | grep -Fq 'http.https://github.com/.extraheader='; then
   printf '%s\n' "\$*" >> "${AUTH_LOG}"
   if [ -n "\${GIT_ASKPASS:-}" ]; then
     printf '%s\n' "\${GIT_ASKPASS}" > "${AUTH_ASKPATH}"
@@ -1712,7 +1748,16 @@ mkdir -p "${LSR_BIN}"
 cat > "${LSR_BIN}/git" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "\${1:-}" = "ls-remote" ]; then
+args=("\$@")
+i=0
+while [ "\${i}" -lt "\${#args[@]}" ]; do
+  case "\${args[\$i]}" in
+    -c) i=\$((i + 2)) ;;
+    --literal-pathspecs) i=\$((i + 1)) ;;
+    *) break ;;
+  esac
+done
+if [ "\${args[\$i]:-}" = "ls-remote" ]; then
   echo "fatal: simulated network error" >&2
   exit 128
 fi
@@ -1964,5 +2009,62 @@ OUT_OWN4="${CASE_OWN}/out_own4.txt"
 git --git-dir="${CASE_OWN}/remote.git" show sync/gdrive:inbox/gdrive/new_sync.md | grep -qx 'incoming v2'
 git --git-dir="${CASE_OWN}/remote.git" show -s --format='%B' sync/gdrive | grep -qx 'GDrive-Sync: true'
 echo "[PASS] pr-branch-ownership-check-blocks-foreign-commits"
+
+# --- 24. Task #34: core.hooksPath=/dev/null isolation + GDRIVE_* unset + .gdrive-sync-ignore protected ---
+CASE_HOOK="$(setup_repo hook_iso)"
+cat > "${CASE_HOOK}/work/.git/hooks/pre-commit" <<'EOF'
+#!/usr/bin/env bash
+echo "PRE_COMMIT_HOOK_EXECUTED" >&2
+exit 1
+EOF
+cat > "${CASE_HOOK}/work/.git/hooks/pre-push" <<'EOF'
+#!/usr/bin/env bash
+echo "PRE_PUSH_HOOK_EXECUTED" >&2
+exit 1
+EOF
+chmod +x "${CASE_HOOK}/work/.git/hooks/pre-commit" "${CASE_HOOK}/work/.git/hooks/pre-push"
+
+REAL_RSYNC="$(command -v rsync)"
+HOOK_BIN="${CASE_HOOK}/bin"
+mkdir -p "${HOOK_BIN}"
+cat > "${HOOK_BIN}/rsync" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "\${GDRIVE_SA_JSON:-}" ] || [ -n "\${GDRIVE_ACCESS_TOKEN:-}" ]; then
+  echo "GDRIVE_CRED_LEAKED_TO_RSYNC" >&2
+  exit 99
+fi
+if [ -n "\${RSYNC_ARGS_DUMP:-}" ]; then
+  printf '%s\n' "\$*" >> "\${RSYNC_ARGS_DUMP}"
+fi
+exec "${REAL_RSYNC}" "\$@"
+EOF
+chmod +x "${HOOK_BIN}/rsync"
+
+cp -r "${CASE_HOOK}/work/inbox/gdrive/." "${CASE_HOOK}/stage/"
+printf 'hook safe\n' > "${CASE_HOOK}/stage/hook_safe.md"
+OUT_HOOK="${CASE_HOOK}/out_hook.txt"
+RSYNC_LOG="${CASE_HOOK}/rsync_args.log"
+: > "${OUT_HOOK}"
+: > "${RSYNC_LOG}"
+HOOK_LOG="$(
+  cd "${CASE_HOOK}/work"
+  env PATH="${HOOK_BIN}:${PATH}" \
+    RSYNC_ARGS_DUMP="${RSYNC_LOG}" \
+    GDRIVE_SA_JSON="synthetic-leaked-sa" GDRIVE_ACCESS_TOKEN="synthetic-leaked-token" \
+    STAGE_DIR="${CASE_HOOK}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=direct STAGED_COUNT=5 STAGED_BYTES=40 \
+    GITHUB_OUTPUT="${OUT_HOOK}" bash "${DELIVER_SH}" 2>&1
+)"
+if printf '%s' "${HOOK_LOG}" | grep -q 'HOOK_EXECUTED\|GDRIVE_CRED_LEAKED'; then
+  echo "::error::[FAIL] hook or Drive credential leaked during deliver.sh: ${HOOK_LOG}"
+  exit 1
+fi
+grep -q -- "--exclude=/.git" "${RSYNC_LOG}"
+grep -q -- "--exclude=/.github" "${RSYNC_LOG}"
+grep -q -- "--exclude=/.gdrive-sync-ignore" "${RSYNC_LOG}"
+[ "$(get_out "${OUT_HOOK}" has_changes)" = "true" ]
+git --git-dir="${CASE_HOOK}/remote.git" show main:inbox/gdrive/hook_safe.md | grep -qx 'hook safe'
+echo "[PASS] task34-git-hook-isolation-and-drive-cred-unset"
 
 echo "All deliver.sh end-to-end tests passed."

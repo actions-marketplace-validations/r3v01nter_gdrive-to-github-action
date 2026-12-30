@@ -18,8 +18,9 @@ DELIVER_LIB_DIR = SRC_DIR / "deliver_lib"
 sys.path.insert(0, str(SRC_DIR))
 sys.path.insert(0, str(DELIVER_LIB_DIR))
 
-import filter_rules  # noqa: E402
 import helpers  # noqa: E402
+
+import filter_rules  # noqa: E402
 
 
 class DeliverHelpersTestSuite(unittest.TestCase):
@@ -34,6 +35,8 @@ class DeliverHelpersTestSuite(unittest.TestCase):
             "nested/.gitea /ci.yml",
             ".pip/pip.conf.",
             "proj/app.code-workspace ",
+            ".gdrive-sync-ignore",
+            ".gdrive-sync-ignore.",
         ):
             with self.subTest(protected=path):
                 self.assertTrue(helpers.is_protected_deletion(path))
@@ -135,6 +138,12 @@ class DeliverHelpersTestSuite(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 helpers.count_stage(str(stage))
             self.assertEqual(ctx.exception.code, 45)
+            (stage / ".github").rmdir()
+
+            (stage / ".gdrive-sync-ignore").write_text("secret:*:*.md\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx2:
+                helpers.count_stage(str(stage))
+            self.assertEqual(ctx2.exception.code, 45)
 
         self.assertEqual(helpers.derive_pr_branch(True, ""), "sync/gdrive-root")
         self.assertEqual(helpers.derive_pr_branch(False, "inbox/gdrive"), "sync/gdrive")

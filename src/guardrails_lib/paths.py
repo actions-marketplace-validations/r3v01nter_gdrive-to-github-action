@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import Iterable, List, Optional, Tuple
 
 from .constants import (
     AGENT_CONFIG_DIRS,
@@ -16,8 +18,151 @@ from .constants import (
     WINDOWS_RESERVED_NAMES,
     GuardrailError,
 )
-from .encoding import collision_key, format_display_path
+from .encoding import collision_key, format_display_path, safe_log_str
 
+MAX_IGNORE_RULES = 200
+MAX_IGNORE_FILE_BYTES = 256 * 1024
+_IGNORE_RULE_NAME_RE = re.compile(r"^(?:\*|[A-Z][A-Z0-9_]*)$")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+def _posix_glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a POSIX relative glob to regex where '*' does not cross '/'."""
+    out: list[str] = ["^"]
+    idx = 0
+    length = len(pattern)
+    while idx < length:
+        ch = pattern[idx]
+        if ch == "*":
+            if idx + 1 < length and pattern[idx + 1] == "*":
+                if idx + 2 < length and pattern[idx + 2] == "/":
+                    out.append("(?:.*/)?")
+                    idx += 3
+                else:
+                    out.append(".*")
+                    idx += 2
+            else:
+                out.append("[^/]*")
+                idx += 1
+        elif ch == "?":
+            out.append("[^/]")
+            idx += 1
+        elif ch == "[":
+            end = pattern.find("]", idx + 1)
+            if end == -1:
+                out.append(re.escape(ch))
+                idx += 1
+            else:
+                body = pattern[idx + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("[" + body + "]")
+                idx = end + 1
+        else:
+            out.append(re.escape(ch))
+            idx += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+def load_ignore_rules(
+    repo_root: Path | None,
+    *,
+    show_names: bool = False,
+) -> list[tuple[str, re.Pattern[str]]]:
+    """Load repo-root .gdrive-sync-ignore rules strictly from a regular non-symlink file.
+
+    Syntax per non-empty, non-comment line (max 200 rules):
+      secret:<RULE_NAME>:<rel_posix_glob>
+    """
+    if repo_root is None:
+        return []
+    ignore_path = repo_root / ".gdrive-sync-ignore"
+    if not os.path.lexists(ignore_path):
+        return []
+    st = os.lstat(ignore_path)
+    if stat.S_ISLNK(st.st_mode):
+        raise GuardrailError(
+            "[PROTECTED_PATH_BLOCKED] Refusing to read symlink .gdrive-sync-ignore from repository root.",
+            error_code="PROTECTED_PATH_BLOCKED",
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise GuardrailError(
+            "[INVALID_INPUT] .gdrive-sync-ignore must be a regular file.",
+            error_code="INVALID_INPUT",
+        )
+    if st.st_size > MAX_IGNORE_FILE_BYTES:
+        raise GuardrailError(
+            f"[INVALID_INPUT] .gdrive-sync-ignore exceeds maximum size ({MAX_IGNORE_FILE_BYTES} B).",
+            error_code="INVALID_INPUT",
+        )
+    try:
+        content = ignore_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise GuardrailError(
+            f"[INVALID_INPUT] .gdrive-sync-ignore must be valid UTF-8: {safe_log_str(str(exc))}",
+            error_code="INVALID_INPUT",
+        ) from exc
+
+    rules: list[tuple[str, re.Pattern[str]]] = []
+    for lineno, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if len(rules) >= MAX_IGNORE_RULES:
+            raise GuardrailError(
+                f"[INVALID_INPUT] .gdrive-sync-ignore exceeds maximum rule count ({MAX_IGNORE_RULES}).",
+                error_code="INVALID_INPUT",
+            )
+        parts = line.split(":", 2)
+        if len(parts) != 3 or parts[0] != "secret":
+            raise GuardrailError(
+                f"[INVALID_INPUT] Invalid .gdrive-sync-ignore syntax on line {lineno} "
+                "(expected 'secret:<RULE_NAME>:<rel_posix_glob>').",
+                error_code="INVALID_INPUT",
+            )
+        rule_name, raw_glob = parts[1], parts[2].replace("\\", "/")
+        if not _IGNORE_RULE_NAME_RE.fullmatch(rule_name):
+            raise GuardrailError(
+                f"[INVALID_INPUT] Invalid rule name in .gdrive-sync-ignore on line {lineno}.",
+                error_code="INVALID_INPUT",
+            )
+        if (
+            not raw_glob
+            or raw_glob.startswith("/")
+            or _WIN_DRIVE_PREFIX_RE.match(raw_glob)
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_glob)
+            or ".." in PurePosixPath(raw_glob).parts
+        ):
+            hint = f" ({format_display_path(raw_glob, show_names)})" if show_names else ""
+            raise GuardrailError(
+                f"[INVALID_INPUT] Invalid relative glob in .gdrive-sync-ignore on line {lineno}{hint}.",
+                error_code="INVALID_INPUT",
+            )
+        try:
+            compiled = _posix_glob_to_regex(raw_glob)
+        except re.error as exc:
+            raise GuardrailError(
+                f"[INVALID_INPUT] Invalid glob pattern in .gdrive-sync-ignore on line {lineno}: "
+                f"{safe_log_str(str(exc))}",
+                error_code="INVALID_INPUT",
+            ) from exc
+        rules.append((rule_name, compiled))
+    return rules
+
+def match_ignore_rule(
+    rule_name: str,
+    candidates: Iterable[str],
+    rules: list[tuple[str, re.Pattern[str]]],
+) -> bool:
+    """Return True if a content secret rule matches any candidate relative POSIX path."""
+    if not rules:
+        return False
+    norm_candidates = tuple(PurePosixPath(c).as_posix() for c in candidates if c)
+    for pat_rule, pat_rx in rules:
+        if pat_rule != "*" and pat_rule != rule_name:
+            continue
+        if any(pat_rx.fullmatch(cand) for cand in norm_candidates):
+            return True
+    return False
 
 def has_permanent_protected_part(parts: Iterable[str]) -> bool:
     low_parts = [part.lower() for part in parts]
@@ -30,16 +175,14 @@ def has_permanent_protected_part(parts: Iterable[str]) -> bool:
             return True
     return False
 
-
-def is_agent_config_path(parts: Tuple[str, ...]) -> bool:
+def is_agent_config_path(parts: tuple[str, ...]) -> bool:
     if not parts:
         return False
     if any(part.lower() in AGENT_CONFIG_DIRS for part in parts):
         return True
     return parts[-1].lower() in AGENT_CONFIG_FILES
 
-
-def is_build_config_path(parts: Tuple[str, ...]) -> bool:
+def is_build_config_path(parts: tuple[str, ...]) -> bool:
     if not parts:
         return False
     low_parts = [part.lower() for part in parts]
@@ -50,8 +193,7 @@ def is_build_config_path(parts: Tuple[str, ...]) -> bool:
             return True
     return False
 
-
-def find_windows_unsafe_reason(parts: Iterable[str]) -> Optional[str]:
+def find_windows_unsafe_reason(parts: Iterable[str]) -> str | None:
     for part in parts:
         if any(
             ord(ch) < 0x20
@@ -69,16 +211,14 @@ def find_windows_unsafe_reason(parts: Iterable[str]) -> Optional[str]:
             return f"uses reserved Windows device name ({stem})"
     return None
 
-
-def dir_prefixes(rel_posix: str) -> List[str]:
+def dir_prefixes(rel_posix: str) -> list[str]:
     parts = PurePosixPath(rel_posix).parts[:-1]
-    prefixes: List[str] = []
+    prefixes: list[str] = []
     cur = ""
     for part in parts:
         cur = f"{cur}/{part}" if cur else part
         prefixes.append(cur)
     return prefixes
-
 
 def ensure_parent_dirs(
     target: Path,
@@ -87,7 +227,7 @@ def ensure_parent_dirs(
     show_names: bool,
 ) -> None:
     cur = target.parent
-    to_check: List[Path] = []
+    to_check: list[Path] = []
     while cur != stage_root and stage_root in cur.parents:
         to_check.append(cur)
         cur = cur.parent
@@ -101,12 +241,11 @@ def ensure_parent_dirs(
             )
     target.parent.mkdir(parents=True, exist_ok=True)
 
-
 def register_staged_path(
     rel_posix: str,
     source_label: str,
     staged_exact: dict[str, str],
-    staged_lower: dict[str, Tuple[str, str]],
+    staged_lower: dict[str, tuple[str, str]],
     staged_dirs_lower: dict[str, str],
     target: Path,
     show_names: bool,
@@ -148,12 +287,11 @@ def register_staged_path(
     staged_exact[rel_posix] = source_label
     staged_lower[rel_key] = (rel_posix, source_label)
 
-
 def check_target_ancestors(repo_root: Path, target_root: Path, show_names: bool) -> None:
     """Walk target_root's ancestor segments under repo_root via os.scandir (O(depth))."""
     repo_res = repo_root.resolve()
     target_abs = Path(os.path.normpath(os.path.abspath(target_root)))
-    rel: Optional[Path] = None
+    rel: Path | None = None
     for candidate_base in (
         Path(os.path.normpath(os.path.abspath(repo_root))),
         Path(os.path.normpath(os.path.abspath(repo_res))),

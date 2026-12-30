@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import IO, List, Optional, Set, Tuple
+from typing import IO
 
 from .archives import (
     ScanBudget,
@@ -59,6 +59,8 @@ from .paths import (
     has_permanent_protected_part,
     is_agent_config_path,
     is_build_config_path,
+    load_ignore_rules,
+    match_ignore_rule,
     register_staged_path,
 )
 from .secrets import (
@@ -69,7 +71,7 @@ from .secrets import (
 )
 
 
-def _write_outputs(output_path: Optional[Path], result: GuardrailResult) -> None:
+def _write_outputs(output_path: Path | None, result: GuardrailResult) -> None:
     if not output_path:
         return
     with open(output_path, "a", encoding="utf-8") as fh:
@@ -79,7 +81,7 @@ def _write_outputs(output_path: Optional[Path], result: GuardrailResult) -> None
         fh.write(f"skipped_nested_count={result.skipped_nested_count}\n")
 
 
-def _write_error_code(output_path: Optional[Path], code: str) -> None:
+def _write_error_code(output_path: Path | None, code: str) -> None:
     if not output_path:
         return
     with open(output_path, "a", encoding="utf-8") as fh:
@@ -99,15 +101,13 @@ _FORBIDDEN_STAGE_PREFIXES = frozenset(
     for p in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/boot")
 )
 
-
 def _paths_overlap(a: Path, b: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
-
 
 def _validate_stage_dir_safe(
     stage_dir: Path,
     raw_dir: Path,
-    target_dir: Optional[Path] = None,
+    target_dir: Path | None = None,
 ) -> None:
     if stage_dir.is_symlink():
         raise GuardrailError(
@@ -121,7 +121,7 @@ def _validate_stage_dir_safe(
             error_code="INVALID_INPUT",
         )
     try:
-        home_res: Optional[Path] = Path.home().resolve()
+        home_res: Path | None = Path.home().resolve()
     except RuntimeError:
         home_res = None
     if home_res is not None and stage_res == home_res:
@@ -146,7 +146,7 @@ def _validate_stage_dir_safe(
                 "Blocked unsafe stage_dir: staging path must not reside inside a system directory.",
                 error_code="INVALID_INPUT",
             )
-    protected: List[tuple[str, Path]] = [
+    protected: list[tuple[str, Path]] = [
         ("raw_dir", raw_dir.resolve()),
         ("current working directory", Path.cwd().resolve()),
     ]
@@ -159,8 +159,7 @@ def _validate_stage_dir_safe(
                 error_code="INVALID_INPUT",
             )
 
-
-def _copy_file_with_deadline(src: Path, dst: Path, deadline: Optional[float]) -> None:
+def _copy_file_with_deadline(src: Path, dst: Path, deadline: float | None) -> None:
     try:
         with open(src, "rb") as sfh, open(dst, "wb") as dfh:
             while True:
@@ -175,14 +174,13 @@ def _copy_file_with_deadline(src: Path, dst: Path, deadline: Optional[float]) ->
         dst.unlink(missing_ok=True)
         raise
 
-
 def _inspect_file_single_pass(
     fh: IO[bytes],
     rel_disp: str,
     ext: str,
     *,
-    deadline: Optional[float],
-) -> Tuple[bytes, bool, List[str], bool]:
+    deadline: float | None,
+) -> tuple[bytes, bool, list[str], bool]:
     """Single-pass streaming read returning (magic_head, has_zip_signal, secret_hits, did_scan_secrets)."""
     head = fh.read(8192)
     magic_head = head[:512]
@@ -191,7 +189,7 @@ def _inspect_file_single_pass(
     saw_lfh_sig = False
     saw_cd_sig = False
     scan_secrets_inline = not (ext in OFFICE_ZIP_EXTS and saw_zip_magic)
-    secret_hits: List[str] = []
+    secret_hits: list[str] = []
 
     enc = detect_text_encoding(head) if scan_secrets_inline else None
     decoder = codecs.getincrementaldecoder(enc)(errors="ignore") if enc is not None else None
@@ -246,27 +244,25 @@ def _inspect_file_single_pass(
     has_zip_signal = saw_zip_magic or saw_eocd_sig or (saw_lfh_sig and saw_cd_sig)
     return magic_head, has_zip_signal, secret_hits, scan_secrets_inline
 
-
-def _pick_error_code(codes: Set[str]) -> str:
+def _pick_error_code(codes: set[str]) -> str:
     for candidate in ERROR_CODE_PRIORITY:
         if candidate in codes:
             return candidate
     return "GUARDRAIL_BLOCKED"
-
 
 def run_guardrails(
     raw_dir: Path,
     stage_dir: Path,
     target_root: Path,
     *,
-    repo_root: Optional[Path] = None,
+    repo_root: Path | None = None,
     unzip_archives: bool = True,
     debug_listing: bool = False,
     skip_nested_zips: bool = False,
     allow_agent_config_files: bool = False,
     allow_build_config_files: bool = False,
     is_private_repo: bool = False,
-    exempt_gh_sha256: Optional[Set[str]] = None,
+    exempt_gh_sha256: set[str] | None = None,
     max_raw_files: int = DEFAULT_MAX_RAW_FILES,
     max_staged_files: int = DEFAULT_MAX_STAGED_FILES,
     max_zip_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
@@ -274,7 +270,7 @@ def run_guardrails(
     max_single_bytes: int = DEFAULT_MAX_SINGLE_BYTES,
     max_unzip_total: int = DEFAULT_MAX_UNZIP_TOTAL,
     scan_timeout_sec: float = DEFAULT_SCAN_TIMEOUT_SEC,
-    output_file: Optional[Path] = None,
+    output_file: Path | None = None,
 ) -> GuardrailResult:
     """Validate downloaded files, safely stage/extract them, and enforce guardrails."""
     phase_start = time.monotonic()
@@ -284,6 +280,7 @@ def run_guardrails(
 
     if repo_root is not None:
         check_target_ancestors(repo_root, target_root, show_names)
+    ignore_rules = load_ignore_rules(repo_root, show_names=show_names)
 
     if not raw_dir.exists():
         raise GuardrailError(
@@ -291,7 +288,7 @@ def run_guardrails(
             error_code="INVALID_INPUT",
         )
 
-    raw_files: List[Path] = []
+    raw_files: list[Path] = []
     for p in sorted(raw_dir.rglob("*")):
         check_deadline(deadline)
         rel_disp = format_display_path(p.relative_to(raw_dir).as_posix(), show_names)
@@ -324,8 +321,8 @@ def run_guardrails(
     stage_resolved = stage_dir.resolve()
 
     try:
-        loose_files: List[Path] = []
-        zip_files: List[Path] = []
+        loose_files: list[Path] = []
+        zip_files: list[Path] = []
         allowed_agent_cfg_count = 0
         allowed_build_cfg_count = 0
         for src in raw_files:
@@ -447,9 +444,9 @@ def run_guardrails(
                 f"::warning::Source contains {unzipped_count} .zip archive(s) ({raw_zip_bytes} B). Archive old ZIPs or pass max_age to keep Actions fast."
             )
 
-        violations: List[str] = []
-        violation_codes: Set[str] = set()
-        staged_files: List[Path] = []
+        violations: list[str] = []
+        violation_codes: set[str] = set()
+        staged_files: list[Path] = []
         for p in sorted(stage_resolved.rglob("*")):
             check_deadline(deadline)
             if p.is_file():
@@ -579,6 +576,16 @@ def run_guardrails(
                 continue
 
             # Single-pass streaming inspection: 7z/RAR check, ZIP signal sniff, magic header, and secret scan.
+            repo_rel_str: str | None = None
+            if repo_root is not None:
+                try:
+                    target_rel = target_root.resolve().relative_to(repo_root.resolve()).as_posix()
+                except ValueError:
+                    target_rel = ""
+                repo_rel_str = rel_str if target_rel in ("", ".") else f"{target_rel}/{rel_str}"
+            ignore_candidates = (
+                (rel_str,) if (repo_rel_str is None or repo_rel_str == rel_str) else (rel_str, repo_rel_str)
+            )
             with open(fp, "rb") as fh:
                 magic_head, has_zip_signal, secret_hits, did_scan_secrets = _inspect_file_single_pass(
                     fh,
@@ -597,6 +604,13 @@ def run_guardrails(
                             max_single_bytes=max_single_bytes,
                             budget=run_budget,
                         ):
+                            if rule_name != "SENSITIVE_EMBEDDED_NAME" and match_ignore_rule(
+                                rule_name, ignore_candidates, ignore_rules
+                            ):
+                                print(
+                                    f"::warning::Ignore rule applied (.gdrive-sync-ignore): {rule_name} on {rel_disp}"
+                                )
+                                continue
                             violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
                             violation_codes.add("SECRET_DETECTED")
                         continue
@@ -609,7 +623,7 @@ def run_guardrails(
                     scan_fileobj_for_secrets(fh, secret_hits, deadline=deadline)
 
                 # Direct content scan runs before tar/gzip decoding so fake-magic plaintext reports SUSPECTED_SECRET.
-                file_sha256: Optional[str] = None
+                file_sha256: str | None = None
                 file_secret_flagged = False
                 for rule_name in secret_hits:
                     if rule_name == "GITHUB_TOKEN" and exempt_set:
@@ -620,6 +634,9 @@ def run_guardrails(
                                 f"::warning::Allowlist exemption applied (exempt_github_token_sha256 exact SHA256 match): {rel_disp}"
                             )
                             continue
+                    if match_ignore_rule(rule_name, ignore_candidates, ignore_rules):
+                        print(f"::warning::Ignore rule applied (.gdrive-sync-ignore): {rule_name} on {rel_disp}")
+                        continue
                     violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
                     violation_codes.add("SECRET_DETECTED")
                     file_secret_flagged = True
@@ -636,6 +653,13 @@ def run_guardrails(
                             max_single_bytes=max_single_bytes,
                             budget=run_budget,
                         ):
+                            if rule_name != "SENSITIVE_EMBEDDED_NAME" and match_ignore_rule(
+                                rule_name, ignore_candidates, ignore_rules
+                            ):
+                                print(
+                                    f"::warning::Ignore rule applied (.gdrive-sync-ignore): {rule_name} on {rel_disp}"
+                                )
+                                continue
                             violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
                             violation_codes.add("SECRET_DETECTED")
                     except GuardrailError as exc:
@@ -676,7 +700,6 @@ def run_guardrails(
     _write_outputs(output_file, result)
     return result
 
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Extract ZIPs and run security guardrails.")
     parser.add_argument("--raw-dir", type=Path, default=None, help="Source directory (default: $RUNNER_TEMP/gdrive_raw)")
@@ -692,8 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exempt-gh-sha256", default=None, help="Comma-separated 64-hex SHA256 allowlist")
     return parser
 
-
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     runner_temp = os.environ.get("RUNNER_TEMP", "")
     raw_env = os.environ.get("RAW_DIR", "").strip()
@@ -720,7 +742,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         stage_dir = Path(runner_temp) / "gdrive_stage"
 
     clean_subdir = os.environ.get("CLEAN_SUBDIR", "").strip()
-    repo_root = Path(".").resolve() if (args.target_root is None and clean_subdir) else None
+    repo_root = Path(".").resolve() if args.target_root is None else None
     target_root = args.target_root if args.target_root is not None else (Path(".") / clean_subdir if clean_subdir else Path("."))
 
     try:

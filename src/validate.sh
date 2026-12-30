@@ -5,6 +5,9 @@ set -euo pipefail
 # Writes validated values (and machine-readable error_code on failure) to
 # GITHUB_OUTPUT when set.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FILTER_RULES_PY="${SCRIPT_DIR}/filter_rules.py"
+
 emit_output() {
   local key="$1"
   local value="$2"
@@ -182,125 +185,9 @@ parse_patterns() {
   local label="$1"
   local raw_env="$2"
   local parsed
-  if ! parsed="$(python3 - "${label}" "${raw_env}" << 'PYPAT'
-import json
-import os
-import sys
-
-label = sys.argv[1]
-raw = os.environ.get(sys.argv[2], "")
-items = []
-for line in raw.splitlines():
-    buf = []
-    depth = 0
-    in_bracket = False
-    escaped = False
-    for ch in line:
-        if ord(ch) < 0x20 or ord(ch) == 0x7F:
-            sys.stderr.write(f"{label} contains forbidden control character\n")
-            sys.exit(1)
-        if escaped:
-            escaped = False
-            buf.append(ch)
-            continue
-        if ch == "\\":
-            escaped = True
-            buf.append(ch)
-            continue
-        if in_bracket:
-            if ch == "]":
-                in_bracket = False
-            buf.append(ch)
-            continue
-        if ch == "[":
-            in_bracket = True
-            buf.append(ch)
-        elif ch == "{":
-            depth += 1
-            if depth > 3:
-                sys.stderr.write(f"{label} exceeds max brace nesting depth of 3\n")
-                sys.exit(1)
-            buf.append(ch)
-        elif ch == "}":
-            if depth == 0:
-                sys.stderr.write(f"{label} contains unmatched closing brace '}}'\n")
-                sys.exit(1)
-            depth -= 1
-            buf.append(ch)
-        elif ch == "," and depth == 0:
-            part = "".join(buf).strip()
-            if part:
-                items.append(part)
-            buf = []
-        else:
-            buf.append(ch)
-    if depth != 0:
-        sys.stderr.write(f"{label} contains unclosed opening brace '{{'\n")
-        sys.exit(1)
-    if in_bracket:
-        sys.stderr.write(f"{label} contains unclosed character class '['\n")
-        sys.exit(1)
-    tail = "".join(buf).strip()
-    if tail:
-        items.append(tail)
-
-if len(items) > 100:
-    sys.stderr.write(f"{label} exceeds maximum of 100 rules ({len(items)})\n")
-    sys.exit(1)
-for item in items:
-    if len(item) > 256:
-        sys.stderr.write(f"{label} rule exceeds maximum length of 256 chars\n")
-        sys.exit(1)
-    if item.startswith(("#", ";", "+ ", "- ", "! ")):
-        sys.stderr.write(f"{label} rule uses forbidden leading rclone filter modifier\n")
-        sys.exit(1)
-    depth = 0
-    in_bracket = False
-    escaped = False
-    brace_len = []
-    for ch in item:
-        if escaped:
-            escaped = False
-            if brace_len:
-                brace_len[-1] += 1
-            continue
-        if ch == "\\":
-            escaped = True
-            if brace_len:
-                brace_len[-1] += 1
-            continue
-        if in_bracket:
-            if ch == "]":
-                in_bracket = False
-            if brace_len:
-                brace_len[-1] += 1
-            continue
-        if ch == "[":
-            in_bracket = True
-            if brace_len:
-                brace_len[-1] += 1
-        elif ch == "{":
-            depth += 1
-            brace_len.append(0)
-        elif ch == "}":
-            if brace_len.pop() == 0:
-                sys.stderr.write(f"{label} rule contains empty brace group '{{}}'\n")
-                sys.exit(1)
-            depth -= 1
-            if brace_len:
-                brace_len[-1] += 1
-        else:
-            if brace_len:
-                brace_len[-1] += 1
-    if in_bracket:
-        sys.stderr.write(f"{label} rule contains unclosed character class '['\n")
-        sys.exit(1)
-if items:
-    print(json.dumps(items, separators=(",", ":")))
-PYPAT
-  )"; then
+  if ! parsed="$(python3 "${FILTER_RULES_PY}" validate "${label}" "${raw_env}")"; then
     emit_output "error_code" "INVALID_INPUT"
-    echo "::error::Invalid ${label} (check control characters, max 100 rules, and max 256 chars per rule)." >&2
+    echo "::error::Invalid ${label} (check control characters, braces, brackets, modifiers, max 100 rules, and max 256 chars per rule)." >&2
     exit 1
   fi
   printf '%s' "${parsed}"

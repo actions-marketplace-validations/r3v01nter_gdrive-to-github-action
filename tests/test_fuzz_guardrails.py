@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import gzip
 import io
-import os
 import pathlib
 import random
-import re
 import struct
 import sys
 import tempfile
@@ -17,25 +15,17 @@ import zipfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
-PULL_SH = SRC_DIR / "pull.sh"
 
 sys.path.insert(0, str(SRC_DIR))
+import filter_rules  # noqa: E402
 import guardrails  # noqa: E402
 
 SYNTH_TOK = "ghp" + "_" + "F" * 24
 
 
-def _compile_pull_pyflt() -> str:
-    src = PULL_SH.read_text(encoding="utf-8")
-    m = re.search(r"<< 'PYFLT'\n(.*?)\nPYFLT", src, re.S)
-    assert m, "PYFLT block not found in src/pull.sh"
-    return m.group(1)
-
-
 class GuardrailsFuzzSuite(unittest.TestCase):
     def test_deterministic_fuzz_320_cases_no_crash_escape_or_leak(self):
         rng = random.Random(20261229)
-        pyflt_code = _compile_pull_pyflt()
         weird_chars = [
             "a", "Z", "0", "_", "-", ".", " ", "\t", "\x00", "\x01", "\x7f",
             "\u200b", "\u202e", "\u00e9", "e\u0301", "\u00df", "中", "¹", ":",
@@ -104,37 +94,15 @@ class GuardrailsFuzzSuite(unittest.TestCase):
                         blob = rng.choice([b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07\x00", b"\x1f\x8b\x08\x00", b""]) + rng.randbytes(rng.randint(0, 80))
                     (raw_dir / f"bad_{idx}{rng.choice(['.zip', '.docx', '.gz', '.bin', '.md'])}").write_bytes(blob)
                 else:
-                    # Random include/exclude filter strings fed to exact PYFLT block from src/pull.sh
+                    # Random include/exclude filter strings fed directly to shared src/filter_rules.py
                     pat_chars = ["*", "?", "{", "}", "[", "]", ",", "-", "+", "#", ";", "!", "a", "z", ".", "/", "\x01", "\x07", "\x1f", "\x7f", "\n"]
                     p1 = "".join(rng.choice(pat_chars) for _ in range(rng.randint(0, 24)))
                     p2 = "".join(rng.choice(pat_chars) for _ in range(rng.randint(0, 24)))
                     out_flt = td_path / f"flt_{idx}.txt"
-                    old_inc = os.environ.get("INCLUDE_PATTERNS")
-                    old_exc = os.environ.get("EXCLUDE_PATTERNS")
-                    old_argv = sys.argv
                     try:
-                        os.environ["INCLUDE_PATTERNS"] = p1
-                        os.environ["EXCLUDE_PATTERNS"] = p2
-                        sys.argv = ["pyflt", str(out_flt)]
-                        with io.StringIO():
-                            old_out = sys.stdout
-                            sys.stdout = io.StringIO()
-                            try:
-                                exec(compile(pyflt_code, "src/pull.sh:PYFLT", "exec"), {})
-                            except SystemExit as se:
-                                self.assertIn(se.code, (0, 2, 3, 4, 5))
-                            finally:
-                                sys.stdout = old_out
-                    finally:
-                        sys.argv = old_argv
-                        if old_inc is None:
-                            os.environ.pop("INCLUDE_PATTERNS", None)
-                        else:
-                            os.environ["INCLUDE_PATTERNS"] = old_inc
-                        if old_exc is None:
-                            os.environ.pop("EXCLUDE_PATTERNS", None)
-                        else:
-                            os.environ["EXCLUDE_PATTERNS"] = old_exc
+                        filter_rules.compile_filter_file(p1, p2, str(out_flt))
+                    except filter_rules.FilterRuleError as exc:
+                        self.assertIn(exc.exit_code, (2, 3, 4, 5))
                     continue
 
                 try:

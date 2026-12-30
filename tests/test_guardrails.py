@@ -1965,6 +1965,125 @@ class GuardrailsTestSuite(unittest.TestCase):
                     (raw / f"ok_meta{e}").write_bytes(b)
                 self.assertEqual(self._run_case(setup_ok_meta).staged_count, 1)
 
+    def test_task26_zip_metadata_prebudget_and_streaming_z64_ext(self):
+        from guardrails_lib import archives as ga
+
+        def _tlv(hdr_id: int, payload: bytes) -> bytes:
+            return struct.pack("<HH", hdr_id, len(payload)) + payload
+
+        def _build_meta_zip(
+            entries: list[tuple[str, bytes, bytes, bytes, bytes]],
+            *,
+            zip64: bool = False,
+            z64_ext_data: bytes = b"",
+        ) -> bytes:
+            local_buf = bytearray()
+            cd_buf = bytearray()
+            for name, data, lfh_extra, cd_extra, cd_comment in entries:
+                fn = name.encode("utf-8")
+                crc = zlib.crc32(data) & 0xFFFFFFFF
+                ver = 45 if zip64 else 20
+                flags = 0x800
+                rel_off = len(local_buf)
+                local_buf += struct.pack(
+                    "<IHHHHHIIIHH",
+                    0x04034B50, ver, flags, 0, 0, 0, crc, len(data), len(data), len(fn), len(lfh_extra),
+                ) + fn + lfh_extra + data
+                cd_buf += struct.pack(
+                    "<IHHHHHHIIIHHHHHII",
+                    0x02014B50, ver, ver, flags, 0, 0, 0, crc, len(data), len(data),
+                    len(fn), len(cd_extra), len(cd_comment), 0, 0, 0, rel_off,
+                ) + fn + cd_extra + cd_comment
+            cd_start = len(local_buf)
+            cd_bytes = bytes(cd_buf)
+            if zip64:
+                eocd64_off = cd_start + len(cd_bytes)
+                rec_size = 44 + len(z64_ext_data)
+                eocd64 = struct.pack(
+                    "<IQHHIIQQQQ",
+                    0x06064B50, rec_size, 45, 45, 0, 0,
+                    len(entries), len(entries), len(cd_bytes), cd_start,
+                ) + z64_ext_data
+                loc64 = struct.pack("<IIQI", 0x07064B50, 0, eocd64_off, 1)
+                eocd = struct.pack(
+                    "<IHHHHIIH",
+                    0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0,
+                )
+                return bytes(local_buf) + cd_bytes + eocd64 + loc64 + eocd
+            eocd = struct.pack(
+                "<IHHHHIIH",
+                0x06054B50, 0, 0, len(entries), len(entries), len(cd_bytes), cd_start, 0,
+            )
+            return bytes(local_buf) + cd_bytes + eocd
+
+        # 1. Single metadata chunk exceeding max_single_bytes fails before reading payload
+        big_extra = _tlv(0x9999, b"A" * 300)
+        blob_big = _build_meta_zip([("word/document.xml", b"<t>ok</t>", b"", big_extra, b"")])
+        def setup_single(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "big_extra.docx").write_bytes(blob_big)
+        orig_read_at = ga._read_at
+        read_lengths: list[int] = []
+        def spy_read_at(fh, offset: int, length: int) -> bytes:
+            read_lengths.append(length)
+            return orig_read_at(fh, offset, length)
+        with mock.patch.object(ga, "_read_at", side_effect=spy_read_at):
+            with self.assertRaises(guardrails.GuardrailError) as ctx_s:
+                self._run_case(setup_single, max_single_bytes=120, max_unzip_total=10000)
+        self.assertEqual(ctx_s.exception.error_code, "SIZE_CEILING_EXCEEDED")
+        self.assertNotIn(len(big_extra), read_lengths)
+
+        # 2. Direct _scan_metadata_bytes enforces max_single_bytes
+        hits: list[str] = []
+        budget = ga.ScanBudget(max_bytes=10000, max_entries=100)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_dir:
+            ga._scan_metadata_bytes(
+                b"X" * 64, "direct.docx", hits, depth=1, max_single_bytes=32, budget=budget
+            )
+        self.assertEqual(ctx_dir.exception.error_code, "SIZE_CEILING_EXCEEDED")
+
+        # 3. Cumulative metadata exceeding max_unzip_total aborts preflight before reading second entry
+        mid_extra = _tlv(0x9999, b"B" * 120)
+        blob_cum = _build_meta_zip([
+            ("word/a.xml", b"<t>a</t>", b"", mid_extra, b""),
+            ("word/b.xml", b"<t>b</t>", b"", mid_extra, b""),
+        ])
+        def setup_cum(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "cum.docx").write_bytes(blob_cum)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_c:
+            self._run_case(setup_cum, max_single_bytes=500, max_unzip_total=200)
+        self.assertEqual(ctx_c.exception.error_code, "SIZE_CEILING_EXCEEDED")
+
+        # 4. >1 MiB ZIP64 EOCD extensible data sector streaming: cross-chunk token caught, clean passes, cap enforced
+        boundary = 1024 * 1024
+        tok_bytes = ("tok=" + FAKE_GH).encode("utf-8")
+        ext_with_cross_tok = b"Z" * (boundary - 10) + tok_bytes + b"Z" * 4096
+        z64_cross = _build_meta_zip(
+            [("word/document.xml", b"<t>safe</t>", b"", b"", b"")],
+            zip64=True,
+            z64_ext_data=ext_with_cross_tok,
+        )
+        def setup_z64_cross(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "z64_cross.docx").write_bytes(z64_cross)
+        with self.assertRaises(guardrails.GuardrailError) as ctx_zc:
+            self._run_case(setup_z64_cross, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx_zc.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx_zc.exception))
+
+        z64_clean = _build_meta_zip(
+            [("word/document.xml", b"<t>safe</t>", b"", b"", b"")],
+            zip64=True,
+            z64_ext_data=b"C" * (boundary + 2048),
+        )
+        def setup_z64_clean(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "z64_clean.docx").write_bytes(z64_clean)
+        self.assertEqual(
+            self._run_case(setup_z64_clean, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024).staged_count,
+            1,
+        )
+        with self.assertRaises(guardrails.GuardrailError) as ctx_zcap:
+            self._run_case(setup_z64_clean, max_single_bytes=512 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx_zcap.exception.error_code, "SIZE_CEILING_EXCEEDED")
+
 
 if __name__ == "__main__":
     unittest.main()

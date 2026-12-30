@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Unit tests importing src/deliver_lib/helpers.py and src/filter_rules.py directly."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC_DIR = REPO_ROOT / "src"
+DELIVER_LIB_DIR = SRC_DIR / "deliver_lib"
+
+sys.path.insert(0, str(SRC_DIR))
+sys.path.insert(0, str(DELIVER_LIB_DIR))
+
+import filter_rules  # noqa: E402
+import helpers  # noqa: E402
+
+
+class DeliverHelpersTestSuite(unittest.TestCase):
+    def test_is_protected_deletion_normalizes_trailing_dots_and_spaces(self):
+        for path in (
+            ".git/config",
+            ".github/workflows/ci.yml",
+            ".github./workflows/ci.yml",
+            ".git /HEAD",
+            ".GITHUB .",
+            "docs/.VSCODE./settings.json",
+            "nested/.gitea /ci.yml",
+            ".pip/pip.conf.",
+            "proj/app.code-workspace ",
+        ):
+            with self.subTest(protected=path):
+                self.assertTrue(helpers.is_protected_deletion(path))
+
+        for path in (
+            "inbox/notes.md",
+            "docs/readme.txt",
+            "notes/.github-notes.md",
+        ):
+            with self.subTest(benign=path):
+                self.assertFalse(helpers.is_protected_deletion(path))
+
+    def test_compute_snapshot_blocks_trailing_dot_protected_deletion(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            target = td_p / "target"
+            stage = td_p / "stage"
+            target.mkdir()
+            stage.mkdir()
+            (stage / "keep.md").write_text("keep\n", encoding="utf-8")
+            (target / "keep.md").write_text("keep\n", encoding="utf-8")
+            dry = td_p / "dry.txt"
+            dry.write_text("*deleting   .github./workflows/evil.yml\n", encoding="utf-8")
+            del_list = td_p / "del.txt"
+
+            with self.assertRaises(SystemExit) as ctx:
+                helpers.compute_snapshot_meta(
+                    "inbox/gdrive",
+                    str(target),
+                    str(stage),
+                    str(dry),
+                    str(del_list),
+                    False,
+                    False,
+                    "a" * 40,
+                    "main",
+                    "direct",
+                    "",
+                )
+            self.assertEqual(ctx.exception.code, 43)
+
+    def test_compute_snapshot_binds_metadata_content_and_missing_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            target = td_p / "target"
+            stage = td_p / "stage"
+            target.mkdir()
+            stage.mkdir()
+            (stage / "keep.md").write_text("keep\n", encoding="utf-8")
+            victim = target / "old.md"
+            victim.write_text("v1\n", encoding="utf-8")
+            dry = td_p / "dry.txt"
+            dry.write_text("*deleting   old.md\n", encoding="utf-8")
+            del_list = td_p / "del.txt"
+
+            c1, h1 = helpers.compute_snapshot_meta(
+                "inbox/gdrive", str(target), str(stage), str(dry), str(del_list),
+                False, True, "a" * 40, "main", "direct", "",
+            )
+            self.assertEqual(c1, 1)
+            self.assertEqual(len(h1), 64)
+
+            # Changing base_head, push_mode, pr_branch, or target file content must alter the 64-hex hash.
+            _, h_head = helpers.compute_snapshot_meta(
+                "inbox/gdrive", str(target), str(stage), str(dry), str(del_list),
+                False, True, "b" * 40, "main", "direct", "",
+            )
+            _, h_mode = helpers.compute_snapshot_meta(
+                "inbox/gdrive", str(target), str(stage), str(dry), str(del_list),
+                False, True, "a" * 40, "main", "pr", "sync/gdrive",
+            )
+            victim.write_text("v2\n", encoding="utf-8")
+            _, h_content = helpers.compute_snapshot_meta(
+                "inbox/gdrive", str(target), str(stage), str(dry), str(del_list),
+                False, True, "a" * 40, "main", "direct", "",
+            )
+            self.assertNotEqual(h1, h_head)
+            self.assertNotEqual(h1, h_mode)
+            self.assertNotEqual(h1, h_content)
+
+            # Unresolvable deletion path exits 42.
+            dry.write_text("*deleting   ghost\\#012.md\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                helpers.compute_snapshot_meta(
+                    "inbox/gdrive", str(target), str(stage), str(dry), str(del_list),
+                    False, False, "a" * 40, "main", "direct", "",
+                )
+            self.assertEqual(ctx.exception.code, 42)
+
+    def test_count_stage_derive_branch_safe_log_and_parse_labels(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = pathlib.Path(td) / "stage"
+            (stage / "sub").mkdir(parents=True)
+            (stage / "a.md").write_text("a", encoding="utf-8")
+            (stage / "sub" / "b.md").write_text("b", encoding="utf-8")
+            self.assertEqual(helpers.count_stage(str(stage)), 2)
+
+            (stage / ".github").mkdir()
+            with self.assertRaises(SystemExit) as ctx:
+                helpers.count_stage(str(stage))
+            self.assertEqual(ctx.exception.code, 45)
+
+        self.assertEqual(helpers.derive_pr_branch(True, ""), "sync/gdrive-root")
+        self.assertEqual(helpers.derive_pr_branch(False, "inbox/gdrive"), "sync/gdrive")
+        self.assertTrue(helpers.derive_pr_branch(False, "docs/notes").startswith("sync/gdrive-"))
+        self.assertEqual(helpers.safe_log_str("::bad%1\n2"), "\\::bad%251%0A2")
+        self.assertEqual(helpers.parse_labels('["sync", " docs "]'), ["sync", "docs"])
+        self.assertEqual(helpers.parse_labels("a, b ,"), ["a", "b"])
+        with self.assertRaises(ValueError):
+            helpers.parse_labels("ok,bad\x07lbl")
+
+    def test_count_stage_blocks_trailing_dot_and_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = pathlib.Path(td) / "stage"
+            stage.mkdir()
+            (stage / "bad.txt").write_text("x", encoding="utf-8")
+            link = stage / "lnk.txt"
+            try:
+                os.symlink(stage / "bad.txt", link)
+            except (OSError, NotImplementedError):
+                self.skipTest("Platform does not allow creating symlinks without privilege.")
+            with self.assertRaises(SystemExit) as ctx:
+                helpers.count_stage(str(stage))
+            self.assertEqual(ctx.exception.code, 44)
+
+
+class FilterRulesTestSuite(unittest.TestCase):
+    def test_rejects_empty_brace_branches_and_invalid_rules(self):
+        bad_cases = (
+            ("*.{}", 5),
+            ("*.{md,}", 5),
+            ("*.{,txt}", 5),
+            ("*.{md,,txt}", 5),
+            ("{a,{b,}}", 5),
+            ("{a,b", 5),
+            ("a,b}", 5),
+            ("{a,{b,{c,{d}}}}", 5),
+            ("[abc", 5),
+            ("# comment", 4),
+            ("; comment", 4),
+            ("+ keep.md", 4),
+            ("- drop.md", 4),
+            ("! invert.md", 4),
+            ("bad\x07.md", 3),
+            ("a" * 257, 2),
+        )
+        for pat, expected_code in bad_cases:
+            with self.subTest(bad_pattern=pat[:32]):
+                with self.assertRaises(filter_rules.FilterRuleError) as ctx:
+                    filter_rules.parse_raw_patterns(pat, "include_patterns")
+                self.assertEqual(ctx.exception.exit_code, expected_code)
+
+        many = ",".join(f"f{i}.md" for i in range(101))
+        with self.assertRaises(filter_rules.FilterRuleError) as ctx_many:
+            filter_rules.parse_raw_patterns(many, "include_patterns")
+        self.assertEqual(ctx_many.exception.exit_code, 2)
+
+    def test_valid_rules_and_compile_output(self):
+        raw_inc = "[a-z].md, *.{md,txt}, 中文/**/*.md, {a,{b,c}}.log"
+        parsed = filter_rules.parse_raw_patterns(raw_inc, "include_patterns")
+        self.assertEqual(
+            parsed,
+            ["[a-z].md", "*.{md,txt}", "中文/**/*.md", "{a,{b,c}}.log"],
+        )
+        inc_json = json.dumps(parsed, separators=(",", ":"))
+        exc_json = json.dumps(["*.tmp", "drafts/**"], separators=(",", ":"))
+
+        with tempfile.TemporaryDirectory() as td:
+            flt_path = pathlib.Path(td) / "filter.txt"
+            wrote = filter_rules.compile_filter_file(inc_json, exc_json, str(flt_path))
+            self.assertTrue(wrote)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(flt_path.stat().st_mode), 0o600)
+            self.assertEqual(
+                flt_path.read_text(encoding="utf-8"),
+                "- *.tmp\n- drafts/**\n+ [a-z].md\n+ *.{md,txt}\n+ 中文/**/*.md\n+ {a,{b,c}}.log\n- **\n",
+            )
+
+            empty_path = pathlib.Path(td) / "empty.txt"
+            self.assertFalse(filter_rules.compile_filter_file("", "  ", str(empty_path)))
+            self.assertFalse(empty_path.exists())
+
+            bracket_path = pathlib.Path(td) / "bracket.txt"
+            self.assertTrue(filter_rules.compile_filter_file("[a-z].md", "", str(bracket_path)))
+            self.assertEqual(bracket_path.read_text(encoding="utf-8"), "+ [a-z].md\n- **\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

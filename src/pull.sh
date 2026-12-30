@@ -4,6 +4,9 @@ set -euo pipefail
 # Install SHA256-pinned rclone v1.76.1 (linux-amd64 / linux-arm64), check for
 # duplicate Drive relative paths, enforce pre-download ceilings, and pull read-only.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FILTER_RULES_PY="${SCRIPT_DIR}/filter_rules.py"
+
 RCLONE_VERSION="v1.76.1"
 RCLONE_SHA256_AMD64="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
 RCLONE_SHA256_ARM64="3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698"
@@ -245,136 +248,8 @@ RCLONE_ARGS=(
   --tpslimit 10
 )
 
-HAS_FILTERS="$(python3 - "${FILTER_FILE}" << 'PYFLT'
-import json
-import os
-import sys
-
-filter_path = sys.argv[1]
-
-def validate_pattern(pat: str) -> None:
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pat):
-        sys.exit(3)
-    if pat.startswith(("#", ";", "+ ", "- ", "! ")):
-        sys.exit(4)
-    depth = 0
-    in_bracket = False
-    escaped = False
-    brace_len = []
-    for ch in pat:
-        if escaped:
-            escaped = False
-            if brace_len:
-                brace_len[-1] += 1
-            continue
-        if ch == "\\":
-            escaped = True
-            if brace_len:
-                brace_len[-1] += 1
-            continue
-        if in_bracket:
-            if ch == "]":
-                in_bracket = False
-            if brace_len:
-                brace_len[-1] += 1
-            continue
-        if ch == "[":
-            in_bracket = True
-            if brace_len:
-                brace_len[-1] += 1
-        elif ch == "{":
-            depth += 1
-            if depth > 3:
-                sys.exit(5)
-            brace_len.append(0)
-        elif ch == "}":
-            if depth == 0:
-                sys.exit(5)
-            if brace_len.pop() == 0:
-                sys.exit(5)
-            depth -= 1
-            if brace_len:
-                brace_len[-1] += 1
-        else:
-            if brace_len:
-                brace_len[-1] += 1
-    if depth != 0 or in_bracket:
-        sys.exit(5)
-
-def load_list(env_name: str) -> list[str]:
-    raw = os.environ.get(env_name, "").strip()
-    if not raw:
-        return []
-    if raw.startswith("["):
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            data = None
-        if data is not None:
-            if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
-                sys.exit(2)
-            return [x.strip() for x in data if x.strip()]
-    items = []
-    for line in raw.splitlines():
-        buf, depth, escaped, in_bracket = [], 0, False, False
-        for ch in line:
-            if escaped:
-                escaped = False
-                buf.append(ch)
-                continue
-            if ch == "\\":
-                escaped = True
-                buf.append(ch)
-                continue
-            if in_bracket:
-                if ch == "]":
-                    in_bracket = False
-                buf.append(ch)
-                continue
-            if ch == "[":
-                in_bracket = True
-                buf.append(ch)
-            elif ch == "{":
-                depth += 1
-                buf.append(ch)
-            elif ch == "}":
-                depth = max(0, depth - 1)
-                buf.append(ch)
-            elif ch == "," and depth == 0:
-                part = "".join(buf).strip()
-                if part:
-                    items.append(part)
-                buf = []
-            else:
-                buf.append(ch)
-        tail = "".join(buf).strip()
-        if tail:
-            items.append(tail)
-    return items
-
-includes = load_list("INCLUDE_PATTERNS")
-excludes = load_list("EXCLUDE_PATTERNS")
-for p in includes + excludes:
-    validate_pattern(p)
-
-if not includes and not excludes:
-    print("false")
-    sys.exit(0)
-
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-if hasattr(os, "O_NOFOLLOW"):
-    flags |= os.O_NOFOLLOW
-fd = os.open(filter_path, flags, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    for pat in excludes:
-        fh.write(f"- {pat}\n")
-    if includes:
-        for pat in includes:
-            fh.write(f"+ {pat}\n")
-        fh.write("- **\n")
-print("true")
-PYFLT
-)" || fail_with "INVALID_INPUT" "Failed to compile include_patterns/exclude_patterns into rclone filter file."
+HAS_FILTERS="$(python3 "${FILTER_RULES_PY}" compile "${FILTER_FILE}")" \
+  || fail_with "INVALID_INPUT" "Failed to compile include_patterns/exclude_patterns into rclone filter file."
 
 if [ "${HAS_FILTERS}" = "true" ]; then
   echo "[INFO] Applying fine-grained rclone --filter-from rules."

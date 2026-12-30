@@ -346,18 +346,9 @@ jobs:
           printf 'tmp\n' > "${TMP_RC}/src/temp.tmp"
           printf 'wip\n' > "${TMP_RC}/src/drafts/wip.md"
 
-          # Extract and execute the exact PYFLT compiler block from src/pull.sh (case 1: exclude + include).
-          python3 - "${TMP_RC}/filter1.txt" << 'PYEOF'
-          import pathlib, re, os
-          src = pathlib.Path("src/pull.sh").read_text(encoding="utf-8")
-          m = re.search(r"<< 'PYFLT'\n(.*?)\nPYFLT", src, re.S)
-          assert m, "PYFLT block not found in src/pull.sh"
-          os.environ["INCLUDE_PATTERNS"] = '["*.md"]'
-          os.environ["EXCLUDE_PATTERNS"] = '["*.tmp","drafts/**"]'
-          import sys
-          sys.argv = ["pyflt", sys.argv[1]]
-          exec(compile(m.group(1), "src/pull.sh:PYFLT", "exec"), {})
-          PYEOF
+          # Compile filter rules using the shared src/filter_rules.py module (case 1: exclude + include).
+          INCLUDE_PATTERNS='["*.md"]' EXCLUDE_PATTERNS='["*.tmp","drafts/**"]' \
+            python3 src/filter_rules.py compile "${TMP_RC}/filter1.txt" >/dev/null
 
           LSF1="$("${RC_BIN}" lsf -R --files-only --filter-from "${TMP_RC}/filter1.txt" ":local:${TMP_RC}/src" | LC_ALL=C sort)"
           EXP1="$(printf '%s\n' "12.md" "a.md" "b.md" "中文笔记.md")"
@@ -367,16 +358,8 @@ jobs:
           [ "${COPY1}" = "${EXP1}" ] || { echo "::error::Mismatch filter1 copy: got '${COPY1}', expected '${EXP1}'"; exit 1; }
 
           # Case 2: [a-z].md character class rule (must not be misparsed as JSON).
-          python3 - "${TMP_RC}/filter2.txt" << 'PYEOF'
-          import pathlib, re, os, sys
-          src = pathlib.Path("src/pull.sh").read_text(encoding="utf-8")
-          m = re.search(r"<< 'PYFLT'\n(.*?)\nPYFLT", src, re.S)
-          assert m, "PYFLT block not found in src/pull.sh"
-          os.environ["INCLUDE_PATTERNS"] = "[a-z].md"
-          os.environ["EXCLUDE_PATTERNS"] = ""
-          sys.argv = ["pyflt", sys.argv[1]]
-          exec(compile(m.group(1), "src/pull.sh:PYFLT", "exec"), {})
-          PYEOF
+          INCLUDE_PATTERNS='[a-z].md' EXCLUDE_PATTERNS='' \
+            python3 src/filter_rules.py compile "${TMP_RC}/filter2.txt" >/dev/null
 
           LSF2="$("${RC_BIN}" lsf -R --files-only --filter-from "${TMP_RC}/filter2.txt" ":local:${TMP_RC}/src" | LC_ALL=C sort)"
           EXP2="$(printf '%s\n' "a.md" "b.md")"

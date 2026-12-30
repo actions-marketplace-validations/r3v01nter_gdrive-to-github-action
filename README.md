@@ -31,7 +31,7 @@ steps:
       fetch-depth: 10
       persist-credentials: false
 
-  - uses: r3v01nter/gdrive-to-github-action@3bc31af44de3767bfee290715044b6cdfffa6ade # v1.2.1
+  - uses: r3v01nter/gdrive-to-github-action@b17c1206620e542b83c8fee701cb447f8c847fae # v1.3.0
     with:
       gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
       gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
@@ -57,7 +57,7 @@ steps:
       token_format: "access_token"
       access_token_scopes: "https://www.googleapis.com/auth/drive.readonly"
       create_credentials_file: false
-  - uses: r3v01nter/gdrive-to-github-action@3bc31af44de3767bfee290715044b6cdfffa6ade # v1.2.1
+  - uses: r3v01nter/gdrive-to-github-action@b17c1206620e542b83c8fee701cb447f8c847fae # v1.3.0
     with:
       gdrive_access_token: ${{ steps.auth.outputs.access_token }}
       gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}

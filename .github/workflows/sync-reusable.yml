@@ -216,10 +216,11 @@ jobs:
           token: ${{ secrets.GH_TOKEN || github.token }}
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
-      # so invoke this repository's root composite Action directly (pinned to frozen SHA on release Commit B).
+      # so invoke this repository's root composite Action directly.
+      # Pinned to the frozen v1.3.0 runtime commit (action.yml and src/ are byte-for-byte identical to v1.3.0).
       - name: Dry-run Google Drive sync
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@main
+        uses: r3v01nter/gdrive-to-github-action@b17c1206620e542b83c8fee701cb447f8c847fae # v1.3.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}
@@ -280,10 +281,10 @@ jobs:
           persist-credentials: false
           token: ${{ secrets.GH_TOKEN || github.token }}
 
-      # Pinned to frozen SHA on release Commit B.
+      # Pinned to the frozen v1.3.0 runtime commit (action.yml and src/ are byte-for-byte identical to v1.3.0).
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@main
+        uses: r3v01nter/gdrive-to-github-action@b17c1206620e542b83c8fee701cb447f8c847fae # v1.3.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}
@@ -345,10 +346,10 @@ jobs:
           persist-credentials: false
           token: ${{ secrets.GH_TOKEN || github.token }}
 
-      # Pinned to frozen SHA on release Commit B.
+      # Pinned to the frozen v1.3.0 runtime commit (action.yml and src/ are byte-for-byte identical to v1.3.0).
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@main
+        uses: r3v01nter/gdrive-to-github-action@b17c1206620e542b83c8fee701cb447f8c847fae # v1.3.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}

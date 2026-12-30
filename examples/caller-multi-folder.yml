@@ -25,8 +25,8 @@ jobs:
 
       - name: Sync notes folder
         id: notes
-        # Pinned to the frozen v1.2.1 full 40-char commit SHA (immutable supply chain).
-        uses: r3v01nter/gdrive-to-github-action@3bc31af44de3767bfee290715044b6cdfffa6ade # v1.2.1
+        # Pinned to the frozen v1.3.0 full 40-char commit SHA (immutable supply chain).
+        uses: r3v01nter/gdrive-to-github-action@b17c1206620e542b83c8fee701cb447f8c847fae # v1.3.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_NOTES_FOLDER_ID }}
@@ -58,8 +58,8 @@ jobs:
 
       - name: Sync exports folder
         id: exports
-        # Pinned to the frozen v1.2.1 full 40-char commit SHA (immutable supply chain).
-        uses: r3v01nter/gdrive-to-github-action@3bc31af44de3767bfee290715044b6cdfffa6ade # v1.2.1
+        # Pinned to the frozen v1.3.0 full 40-char commit SHA (immutable supply chain).
+        uses: r3v01nter/gdrive-to-github-action@b17c1206620e542b83c8fee701cb447f8c847fae # v1.3.0
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.GDRIVE_EXPORTS_FOLDER_ID }}

@@ -7,6 +7,7 @@ name: Live E2E (Manual Sandbox)
 #    on the `e2e-sandbox` environment (never grant write access to personal Drive folders).
 # 4. For optional `auth_mode: wif`, configure `GCP_WIF_PROVIDER` and `GCP_SERVICE_ACCOUNT`
 #    variables on `e2e-sandbox` (scoped to `drive.readonly` only).
+# Local action steps keep `uses: ./` for `actionlint v1.7.12` compatibility (before native `$/` support).
 
 on:
   workflow_dispatch:
@@ -87,7 +88,7 @@ jobs:
 
       - name: Dry-run with include/exclude filters (zero write)
         id: dry_filters
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
@@ -102,7 +103,7 @@ jobs:
 
       - name: Dry-run with mirror_delete PREVIEW (zero write)
         id: dry_mirror
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
@@ -184,7 +185,7 @@ jobs:
 
       - name: Run root Action in direct mode
         id: sync
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
@@ -312,7 +313,7 @@ jobs:
 
       - name: Run 1 — pull, extract, scan, push PR branch, and open PR
         id: run1
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
@@ -337,7 +338,7 @@ jobs:
 
       - name: Run 2 — verify idempotent PR reuse (no duplicate push or PR)
         id: run2
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
@@ -503,7 +504,7 @@ jobs:
       - name: Dry-run root Action with keyless WIF token
         id: wif_sync
         if: ${{ steps.check_wif.outputs.configured == 'true' }}
-        uses: ./
+        uses: ./ # zizmor: ignore[self-repository]
         with:
           gdrive_access_token: ${{ steps.gcp_auth.outputs.access_token }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}

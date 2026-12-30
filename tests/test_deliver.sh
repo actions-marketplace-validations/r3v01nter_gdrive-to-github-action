@@ -1876,12 +1876,14 @@ HUMAN_SHA="$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)"
 
 OUT_OWN1="${CASE_OWN}/out_own1.txt"
 : > "${OUT_OWN1}"
-if (
+if ! OWN1_LOG="$(
   cd "${CASE_OWN}/work"
   env STAGE_DIR="${CASE_OWN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=40 \
-    GITHUB_OUTPUT="${OUT_OWN1}" bash "${DELIVER_SH}"
-) >/dev/null 2>&1; then
+    GITHUB_OUTPUT="${OUT_OWN1}" bash "${DELIVER_SH}" 2>&1
+)"; then
+  printf '%s' "${OWN1_LOG}" | grep -q 'not owned by this sync Action'
+else
   echo "::error::[FAIL] PR overwrite of human commit should fail closed"
   exit 1
 fi
@@ -1890,6 +1892,7 @@ fi
 git --git-dir="${CASE_OWN}/remote.git" show sync/gdrive:human_note.md | grep -qx 'human note'
 
 # 23b. Bot commit missing GDrive-Sync: true trailer -> BRANCH_SAFETY_ERROR, remote commit preserved
+git -C "${CASE_OWN}/work" checkout -q main
 git -C "${OWN_CLONE}" config user.name "github-actions[bot]"
 git -C "${OWN_CLONE}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 printf 'autofix\n' > "${OWN_CLONE}/autofix.md"
@@ -1900,12 +1903,14 @@ BOT_NOTRAILER_SHA="$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdriv
 
 OUT_OWN2="${CASE_OWN}/out_own2.txt"
 : > "${OUT_OWN2}"
-if (
+if ! OWN2_LOG="$(
   cd "${CASE_OWN}/work"
   env STAGE_DIR="${CASE_OWN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=40 \
-    GITHUB_OUTPUT="${OUT_OWN2}" bash "${DELIVER_SH}"
-) >/dev/null 2>&1; then
+    GITHUB_OUTPUT="${OUT_OWN2}" bash "${DELIVER_SH}" 2>&1
+)"; then
+  printf '%s' "${OWN2_LOG}" | grep -q 'not owned by this sync Action'
+else
   echo "::error::[FAIL] PR overwrite of bot commit without GDrive-Sync trailer should fail closed"
   exit 1
 fi
@@ -1913,6 +1918,7 @@ fi
 [ "$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)" = "${BOT_NOTRAILER_SHA}" ]
 
 # 23c. Human commit spoofing GDrive-Sync: true trailer -> BRANCH_SAFETY_ERROR
+git -C "${CASE_OWN}/work" checkout -q main
 git -C "${OWN_CLONE}" config user.name "spoof-human"
 git -C "${OWN_CLONE}" config user.email "spoof@example.com"
 printf 'spoof\n' > "${OWN_CLONE}/spoof.md"
@@ -1923,12 +1929,14 @@ SPOOF_SHA="$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)"
 
 OUT_OWN3="${CASE_OWN}/out_own3.txt"
 : > "${OUT_OWN3}"
-if (
+if ! OWN3_LOG="$(
   cd "${CASE_OWN}/work"
   env STAGE_DIR="${CASE_OWN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
     PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=40 \
-    GITHUB_OUTPUT="${OUT_OWN3}" bash "${DELIVER_SH}"
-) >/dev/null 2>&1; then
+    GITHUB_OUTPUT="${OUT_OWN3}" bash "${DELIVER_SH}" 2>&1
+)"; then
+  printf '%s' "${OWN3_LOG}" | grep -q 'not owned by this sync Action'
+else
   echo "::error::[FAIL] PR overwrite of human commit spoofing trailer should fail closed"
   exit 1
 fi
@@ -1936,6 +1944,7 @@ fi
 [ "$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)" = "${SPOOF_SHA}" ]
 
 # 23d. Valid prior sync commit (github-actions[bot] + GDrive-Sync: true) -> updates cleanly
+git -C "${CASE_OWN}/work" checkout -q main
 git -C "${OWN_CLONE}" config user.name "github-actions[bot]"
 git -C "${OWN_CLONE}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 printf 'old sync\n' > "${OWN_CLONE}/old_sync.md"

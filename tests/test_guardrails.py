@@ -1587,6 +1587,195 @@ class GuardrailsTestSuite(unittest.TestCase):
         self.assertEqual(ctx_3l.exception.error_code, "SECRET_DETECTED")
         self.assertNotIn(FAKE_GH, str(ctx_3l.exception))
 
+    def test_task23_unregistered_orphan_lfh_and_data_descriptor_validation(self):
+        def _raw_deflate(data: bytes) -> bytes:
+            comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
+            return comp.compress(data) + comp.flush()
+
+        def _make_entry(
+            name: str,
+            raw_data: bytes,
+            *,
+            compress: bool = True,
+            use_dd: bool = False,
+            dd_mode: str = "sig16",
+            zip64_ver: bool = False,
+            cd_fname_override: bytes | None = None,
+        ) -> tuple[bytes, bytes, int, int, int]:
+            fn = name.encode("utf-8")
+            crc = zlib.crc32(raw_data) & 0xFFFFFFFF
+            if compress:
+                method = 8
+                payload = _raw_deflate(raw_data)
+            else:
+                method = 0
+                payload = raw_data
+            ver = 45 if zip64_ver else 20
+            flags = 0x800 | (0x08 if use_dd else 0)
+            lfh_crc = 0 if use_dd else crc
+            lfh_comp = 0 if use_dd else len(payload)
+            lfh_uncomp = 0 if use_dd else len(raw_data)
+            lfh = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50, ver, flags, method, 0, 0, lfh_crc, lfh_comp, lfh_uncomp, len(fn), 0,
+            ) + fn + payload
+            if use_dd:
+                if dd_mode == "sig16":
+                    lfh += b"PK\x07\x08" + struct.pack("<III", crc, len(payload), len(raw_data))
+                elif dd_mode == "unsig12":
+                    lfh += struct.pack("<III", crc, len(payload), len(raw_data))
+                elif dd_mode == "sig24":
+                    lfh += b"PK\x07\x08" + struct.pack("<IQQ", crc, len(payload), len(raw_data))
+                elif dd_mode == "unsig20":
+                    lfh += struct.pack("<IQQ", crc, len(payload), len(raw_data))
+            cd_fn = cd_fname_override if cd_fname_override is not None else fn
+            cd_fields = (ver, ver, flags, method, crc, len(payload), len(raw_data), cd_fn)
+            return lfh, cd_fields, crc, len(payload), len(raw_data)  # type: ignore[return-value]
+
+        def _assemble_zip(
+            local_parts: list[bytes],
+            registered_cd: list[tuple[int, tuple]],
+            *,
+            prefix: bytes = b"",
+            zip64: bool = False,
+        ) -> bytes:
+            cd_buf = bytearray()
+            for rel_off, fields in registered_cd:
+                ver_m, ver_n, flags, method, crc, csz, usz, cd_fn = fields
+                cd_buf += struct.pack(
+                    "<IHHHHHHIIIHHHHHII",
+                    0x02014B50, ver_m, ver_n, flags, method, 0, 0, crc, csz, usz,
+                    len(cd_fn), 0, 0, 0, 0, 0, rel_off,
+                ) + cd_fn
+            body = b"".join(local_parts)
+            cd_start = len(body)
+            cd_bytes = bytes(cd_buf)
+            if zip64:
+                eocd64_off = cd_start + len(cd_bytes)
+                eocd64 = struct.pack(
+                    "<IQHHIIQQQQ",
+                    0x06064B50, 44, 45, 45, 0, 0,
+                    len(registered_cd), len(registered_cd), len(cd_bytes), cd_start,
+                )
+                loc64 = struct.pack("<IIQI", 0x07064B50, 0, eocd64_off, 1)
+                eocd = struct.pack(
+                    "<IHHHHIIH",
+                    0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0,
+                )
+                return prefix + body + cd_bytes + eocd64 + loc64 + eocd
+            eocd = struct.pack(
+                "<IHHHHIIH",
+                0x06054B50, 0, 0, len(registered_cd), len(registered_cd), len(cd_bytes), cd_start, 0,
+            )
+            return prefix + body + cd_bytes + eocd
+
+        secret_bytes = ("tok=" + FAKE_GH).encode("utf-8")
+        safe_lfh, safe_cd, *_ = _make_entry("safe.txt", b"harmless")
+        xml_lfh, xml_cd, *_ = _make_entry("word/document.xml", b"<w:t>safe</w:t>")
+        b_lfh, b_cd, *_ = _make_entry("b.txt", b"also safe")
+        orphan_lfh, _orphan_cd, *_ = _make_entry("orphan.txt", secret_bytes, compress=True)
+
+        # 1. Plain ZIP with unregistered orphan DEFLATE secret LFH -> CORRUPT_ZIP
+        plain_orphan = _assemble_zip([safe_lfh, orphan_lfh], [(0, safe_cd)])
+        def setup_plain(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "plain.zip").write_bytes(plain_orphan)
+        with self.assertRaises(guardrails.GuardrailError) as ctx1:
+            self._run_case(setup_plain)
+        self.assertEqual(ctx1.exception.error_code, "CORRUPT_ZIP")
+
+        # 2. Office ZIPs (.docx / .xlsx / .pptx) with unregistered orphan LFH (GPT PoC) -> CORRUPT_ZIP
+        office_orphan = _assemble_zip([xml_lfh, orphan_lfh], [(0, xml_cd)])
+        for ext in (".docx", ".xlsx", ".pptx"):
+            with self.subTest(office_orphan=ext):
+                def setup_off(raw: pathlib.Path, target: pathlib.Path, e=ext):
+                    (raw / f"evil{e}").write_bytes(office_orphan)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_o:
+                    self._run_case(setup_off)
+                self.assertEqual(ctx_o.exception.error_code, "CORRUPT_ZIP")
+
+        # 3. SFX ZIP with orphan LFH after normal entry AND before base_offset -> both CORRUPT_ZIP
+        sfx_after = _assemble_zip([safe_lfh, orphan_lfh], [(0, safe_cd)], prefix=b"SFX_PREFIX\n")
+        sfx_before = _assemble_zip([safe_lfh], [(0, safe_cd)], prefix=b"SFX_PREFIX\n" + orphan_lfh)
+        for label, blob in (("after", sfx_after), ("before", sfx_before)):
+            with self.subTest(sfx_orphan=label):
+                def setup_sfx(raw: pathlib.Path, target: pathlib.Path, b=blob):
+                    (raw / "sfx.zip").write_bytes(b)
+                with self.assertRaises(guardrails.GuardrailError) as ctx_s:
+                    self._run_case(setup_sfx)
+                self.assertEqual(ctx_s.exception.error_code, "CORRUPT_ZIP")
+
+        # 4. ZIP64 with unregistered orphan LFH -> CORRUPT_ZIP
+        z64_safe_lfh, z64_safe_cd, *_ = _make_entry("safe.txt", b"ok", zip64_ver=True)
+        z64_orphan = _assemble_zip([z64_safe_lfh, orphan_lfh], [(0, z64_safe_cd)], zip64=True)
+        def setup_z64(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "z64.zip").write_bytes(z64_orphan)
+        with self.assertRaises(guardrails.GuardrailError) as ctx4:
+            self._run_case(setup_z64)
+        self.assertEqual(ctx4.exception.error_code, "CORRUPT_ZIP")
+
+        # 5. Sandwiched orphan: a.txt (registered) + orphan.txt (unregistered) + b.txt (registered) -> CORRUPT_ZIP
+        sandwich = _assemble_zip(
+            [safe_lfh, orphan_lfh, b_lfh],
+            [(0, safe_cd), (len(safe_lfh) + len(orphan_lfh), b_cd)],
+        )
+        def setup_sand(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "sandwich.zip").write_bytes(sandwich)
+        with self.assertRaises(guardrails.GuardrailError) as ctx5:
+            self._run_case(setup_sand)
+        self.assertEqual(ctx5.exception.error_code, "CORRUPT_ZIP")
+
+        # 6. Orphan LFH carrying a nested ZIP with secret -> CORRUPT_ZIP
+        inner_buf = io.BytesIO()
+        with zipfile.ZipFile(inner_buf, "w", zipfile.ZIP_DEFLATED) as izf:
+            izf.writestr("leak.txt", secret_bytes)
+        nested_orphan_lfh, _unused, *_ = _make_entry("hidden.zip", inner_buf.getvalue(), compress=False)
+        nested_orphan_zip = _assemble_zip([safe_lfh, nested_orphan_lfh], [(0, safe_cd)])
+        def setup_nest_orph(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "nested_orphan.docx").write_bytes(nested_orphan_zip)
+        with self.assertRaises(guardrails.GuardrailError) as ctx6:
+            self._run_case(setup_nest_orph)
+        self.assertEqual(ctx6.exception.error_code, "CORRUPT_ZIP")
+
+        # 7. Legitimate Data Descriptor ZIPs (16B signed, 12B unsigned, 24B ZIP64 signed) pass on both .zip and .docx
+        for dd_mode, use_z64 in (("sig16", False), ("unsig12", False), ("sig24", True)):
+            clean_lfh, clean_cd, *_ = _make_entry(
+                "word/document.xml", b"<w:t>valid dd</w:t>", use_dd=True, dd_mode=dd_mode, zip64_ver=use_z64
+            )
+            sec_lfh, sec_cd, *_ = _make_entry(
+                "word/document.xml", secret_bytes, use_dd=True, dd_mode=dd_mode, zip64_ver=use_z64
+            )
+            clean_dd_blob = _assemble_zip([clean_lfh], [(0, clean_cd)], zip64=use_z64)
+            sec_dd_blob = _assemble_zip([sec_lfh], [(0, sec_cd)], zip64=use_z64)
+            for ext in (".zip", ".docx"):
+                with self.subTest(dd_mode=dd_mode, ext=ext, kind="clean"):
+                    def setup_ddc(raw: pathlib.Path, target: pathlib.Path, e=ext, b=clean_dd_blob):
+                        (raw / f"dd_ok{e}").write_bytes(b)
+                    self.assertEqual(self._run_case(setup_ddc).staged_count, 1)
+                with self.subTest(dd_mode=dd_mode, ext=ext, kind="secret"):
+                    def setup_dds(raw: pathlib.Path, target: pathlib.Path, e=ext, b=sec_dd_blob):
+                        (raw / f"dd_sec{e}").write_bytes(b)
+                    with self.assertRaises(guardrails.GuardrailError) as ctx_dd:
+                        self._run_case(setup_dds)
+                    self.assertEqual(ctx_dd.exception.error_code, "SECRET_DETECTED")
+                    self.assertNotIn(FAKE_GH, str(ctx_dd.exception))
+
+        # 8a. Office .docx with non-empty prefix (base_offset > 0) -> CORRUPT_ZIP
+        prefixed_docx = _assemble_zip([xml_lfh], [(0, xml_cd)], prefix=b"HIDDEN_PREFIX\n")
+        def setup_pref_docx(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "prefixed.docx").write_bytes(prefixed_docx)
+        with self.assertRaises(guardrails.GuardrailError) as ctx8a:
+            self._run_case(setup_pref_docx)
+        self.assertEqual(ctx8a.exception.error_code, "CORRUPT_ZIP")
+
+        # 8b. LFH filename != CD filename spoofing -> CORRUPT_ZIP
+        spoof_lfh, spoof_cd, *_ = _make_entry("real.txt", b"data", cd_fname_override=b"fake.txt")
+        spoof_name_zip = _assemble_zip([spoof_lfh], [(0, spoof_cd)])
+        def setup_spoof_fn(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "spoof_fn.zip").write_bytes(spoof_name_zip)
+        with self.assertRaises(guardrails.GuardrailError) as ctx8b:
+            self._run_case(setup_spoof_fn)
+        self.assertEqual(ctx8b.exception.error_code, "CORRUPT_ZIP")
+
 
 if __name__ == "__main__":
     unittest.main()

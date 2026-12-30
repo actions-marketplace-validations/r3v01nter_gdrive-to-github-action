@@ -167,30 +167,47 @@ def _stream_contains_any(fh: IO[bytes], end_offset: int, needles: Tuple[bytes, .
     return False
 
 
-def _parse_zip64_local_offset(extra: bytes, uncomp_size32: int, comp_size32: int) -> Optional[int]:
+def _parse_zip64_extra(
+    extra: bytes,
+    uncomp_size32: int,
+    comp_size32: int,
+    local_off32: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[int], Optional[int], bool]:
+    """Parse ZIP64 extra field 0x0001 per PKWARE APPNOTE 4.5.3.
+
+    Returns ``(uncomp_size, comp_size, local_off, found_zip64_or_err)``.
+    Malformed/truncated extra fields return ``(None, None, None, True)``.
+    """
     idx = 0
     end = len(extra)
     while idx + 4 <= end:
         hdr_id, data_size = struct.unpack_from("<HH", extra, idx)
         idx += 4
         if idx + data_size > end:
-            return None
+            return None, None, None, True
         if hdr_id == 0x0001:
             sub = idx
             sub_end = idx + data_size
+            uncomp_val: Optional[int] = uncomp_size32
+            comp_val: Optional[int] = comp_size32
+            off_val: Optional[int] = local_off32
             if uncomp_size32 == 0xFFFFFFFF:
                 if sub + 8 > sub_end:
-                    return None
+                    return None, None, None, True
+                uncomp_val = struct.unpack_from("<Q", extra, sub)[0]
                 sub += 8
             if comp_size32 == 0xFFFFFFFF:
                 if sub + 8 > sub_end:
-                    return None
+                    return None, None, None, True
+                comp_val = struct.unpack_from("<Q", extra, sub)[0]
                 sub += 8
-            if sub + 8 > sub_end:
-                return None
-            return struct.unpack_from("<Q", extra, sub)[0]
+            if local_off32 == 0xFFFFFFFF:
+                if sub + 8 > sub_end:
+                    return None, None, None, True
+                off_val = struct.unpack_from("<Q", extra, sub)[0]
+            return uncomp_val, comp_val, off_val, True
         idx += data_size
-    return None
+    return uncomp_size32, comp_size32, local_off32, False
 
 
 def is_zip_like_fileobj(fh: IO[bytes], *, deadline: Optional[float] = None) -> bool:
@@ -291,9 +308,10 @@ def _preflight_zip_fileobj(
     max_zip_entries: int,
     zip_disp: str,
     *,
+    allow_sfx: bool = True,
     deadline: Optional[float] = None,
 ) -> int:
-    """Strictly validate EOCD uniqueness, ZIP64 consistency, prefix cleanliness, and CD entries.
+    """Strictly validate EOCD uniqueness, ZIP64 consistency, prefix cleanliness, LFH<->CD parity, and tight span coverage.
 
     Returns the verified ``expected_entries`` count before ``zipfile.ZipFile`` is invoked.
     """
@@ -417,7 +435,7 @@ def _preflight_zip_fileobj(
             error_code="CORRUPT_ZIP",
         )
 
-    if total_entries == 0 and cd_size != 0:
+    if total_entries == 0 and (cd_size != 0 or actual_cd_start != base_offset):
         raise GuardrailError(
             f"Blocked invalid/corrupt zip archive ({zip_disp}): zero-entry EOCD with non-empty central directory.",
             error_code="CORRUPT_ZIP",
@@ -428,16 +446,23 @@ def _preflight_zip_fileobj(
             error_code="CORRUPT_ZIP",
         )
 
-    # Prefix scan catches spliced ZIPs / appended fake EOCDs before base_offset.
+    # Prefix gate: read-only Office/nested containers forbid any prepended bytes;
+    # SFX ZIPs forbid any hidden LFH/CD/EOCD structure before base_offset.
     if base_offset > 0:
-        needles = (b"PK\x03\x04", b"PK\x01\x02", b"PK\x05\x06") if total_entries == 0 else (b"PK\x01\x02", b"PK\x05\x06")
-        if _stream_contains_any(fh, base_offset, needles, deadline=deadline):
+        if not allow_sfx:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): unexpected prepended bytes before archive start.",
+                error_code="CORRUPT_ZIP",
+            )
+        if _stream_contains_any(fh, base_offset, (b"PK\x03\x04", b"PK\x01\x02", b"PK\x05\x06"), deadline=deadline):
             raise GuardrailError(
                 f"Blocked invalid/corrupt zip archive ({zip_disp}): hidden ZIP structure before declared base offset.",
                 error_code="CORRUPT_ZIP",
             )
 
-    # Strictly walk every central directory entry and verify local header alignment.
+    # Strictly walk every central directory entry, verify LFH<->CD consistency and Data Descriptors,
+    # and collect exact byte spans for tight gap-free/overlap-free coverage validation.
+    entries: List[Tuple[int, List[int]]] = []
     cur_pos = actual_cd_start
     walked = 0
     while cur_pos < cd_end:
@@ -453,30 +478,108 @@ def _preflight_zip_fileobj(
                 f"Blocked invalid/corrupt zip archive ({zip_disp}): invalid central directory signature.",
                 error_code="CORRUPT_ZIP",
             )
-        comp_size, uncomp_size = struct.unpack_from("<II", hdr, 20)
+        cd_flags, cd_method = struct.unpack_from("<HH", hdr, 8)
+        cd_crc, cd_comp32, cd_uncomp32 = struct.unpack_from("<III", hdr, 16)
         fname_len, extra_len, cmt_len = struct.unpack_from("<HHH", hdr, 28)
-        local_off = struct.unpack_from("<I", hdr, 42)[0]
+        local_off32 = struct.unpack_from("<I", hdr, 42)[0]
         next_pos = cur_pos + 46 + fname_len + extra_len + cmt_len
         if next_pos > cd_end:
             raise GuardrailError(
                 f"Blocked invalid/corrupt zip archive ({zip_disp}): central directory entry overflows bounds.",
                 error_code="CORRUPT_ZIP",
             )
-        if local_off == 0xFFFFFFFF:
-            extra = _read_at(fh, cur_pos + 46 + fname_len, extra_len) if extra_len else b""
-            parsed_off = _parse_zip64_local_offset(extra, uncomp_size, comp_size)
-            if parsed_off is None:
-                raise GuardrailError(
-                    f"Blocked invalid/corrupt zip archive ({zip_disp}): missing ZIP64 local header offset.",
-                    error_code="CORRUPT_ZIP",
-                )
-            local_off = parsed_off
+        cd_fname = _read_at(fh, cur_pos + 46, fname_len) if fname_len else b""
+        cd_extra = _read_at(fh, cur_pos + 46 + fname_len, extra_len) if extra_len else b""
+        cd_uncomp_size, cd_comp_size, local_off, cd_has_z64 = _parse_zip64_extra(
+            cd_extra, cd_uncomp32, cd_comp32, local_off32
+        )
+        if cd_uncomp_size is None or cd_comp_size is None or local_off is None:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): invalid ZIP64 extra field in central directory.",
+                error_code="CORRUPT_ZIP",
+            )
+        if (cd_uncomp32 == 0xFFFFFFFF or cd_comp32 == 0xFFFFFFFF or local_off32 == 0xFFFFFFFF) and not cd_has_z64:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): missing ZIP64 extra field in central directory.",
+                error_code="CORRUPT_ZIP",
+            )
+
         local_abs = base_offset + local_off
-        if local_abs < 0 or local_abs > actual_cd_start - 30 or _read_at(fh, local_abs, 4) != b"PK\x03\x04":
+        if local_abs < base_offset or local_abs > actual_cd_start - 30:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): central directory points outside local area.",
+                error_code="CORRUPT_ZIP",
+            )
+        lfh = _read_at(fh, local_abs, 30)
+        if len(lfh) != 30 or lfh[:4] != b"PK\x03\x04":
             raise GuardrailError(
                 f"Blocked invalid/corrupt zip archive ({zip_disp}): central directory points to invalid local header.",
                 error_code="CORRUPT_ZIP",
             )
+        _lfh_ver, lfh_flags, lfh_method = struct.unpack_from("<HHH", lfh, 4)
+        lfh_crc, lfh_comp32, lfh_uncomp32 = struct.unpack_from("<III", lfh, 14)
+        lfh_fname_len, lfh_extra_len = struct.unpack_from("<HH", lfh, 26)
+        if lfh_method != cd_method or lfh_flags != cd_flags:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): local header flags/method mismatch central directory.",
+                error_code="CORRUPT_ZIP",
+            )
+        data_start = local_abs + 30 + lfh_fname_len + lfh_extra_len
+        data_end = data_start + cd_comp_size
+        if data_end > actual_cd_start:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): local entry payload overflows central directory.",
+                error_code="CORRUPT_ZIP",
+            )
+        lfh_fname = _read_at(fh, local_abs + 30, lfh_fname_len) if lfh_fname_len else b""
+        if lfh_fname != cd_fname:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): local header filename mismatch central directory.",
+                error_code="CORRUPT_ZIP",
+            )
+
+        if (cd_flags & 0x08) == 0:
+            lfh_uncomp_size = lfh_uncomp32
+            lfh_comp_size = lfh_comp32
+            if lfh_uncomp32 == 0xFFFFFFFF or lfh_comp32 == 0xFFFFFFFF:
+                lfh_extra = _read_at(fh, local_abs + 30 + lfh_fname_len, lfh_extra_len) if lfh_extra_len else b""
+                lfh_uncomp_size, lfh_comp_size, _unused, lfh_has_z64 = _parse_zip64_extra(
+                    lfh_extra, lfh_uncomp32, lfh_comp32, None
+                )
+                if not lfh_has_z64 or lfh_uncomp_size is None or lfh_comp_size is None:
+                    raise GuardrailError(
+                        f"Blocked invalid/corrupt zip archive ({zip_disp}): invalid ZIP64 extra field in local header.",
+                        error_code="CORRUPT_ZIP",
+                    )
+            if lfh_crc != cd_crc or lfh_comp_size != cd_comp_size or lfh_uncomp_size != cd_uncomp_size:
+                raise GuardrailError(
+                    f"Blocked invalid/corrupt zip archive ({zip_disp}): local header size/CRC mismatch central directory.",
+                    error_code="CORRUPT_ZIP",
+                )
+            candidate_ends = [data_end]
+        else:
+            dd = _read_at(fh, data_end, min(24, actual_cd_start - data_end))
+            candidate_ends = []
+            if cd_comp_size < 0xFFFFFFFF and cd_uncomp_size < 0xFFFFFFFF:
+                sig16 = b"PK\x07\x08" + struct.pack("<III", cd_crc, cd_comp_size, cd_uncomp_size)
+                if len(dd) >= 16 and dd[:16] == sig16:
+                    candidate_ends.append(data_end + 16)
+                unsig12 = struct.pack("<III", cd_crc, cd_comp_size, cd_uncomp_size)
+                if len(dd) >= 12 and dd[:12] == unsig12:
+                    candidate_ends.append(data_end + 12)
+            sig24 = b"PK\x07\x08" + struct.pack("<IQQ", cd_crc, cd_comp_size, cd_uncomp_size)
+            if len(dd) >= 24 and dd[:24] == sig24:
+                candidate_ends.append(data_end + 24)
+            unsig20 = struct.pack("<IQQ", cd_crc, cd_comp_size, cd_uncomp_size)
+            if len(dd) >= 20 and dd[:20] == unsig20:
+                candidate_ends.append(data_end + 20)
+            if not candidate_ends:
+                raise GuardrailError(
+                    f"Blocked invalid/corrupt zip archive ({zip_disp}): missing or invalid data descriptor.",
+                    error_code="CORRUPT_ZIP",
+                )
+
+        entries.append((local_abs, candidate_ends))
         cur_pos = next_pos
         walked += 1
 
@@ -486,13 +589,42 @@ def _preflight_zip_fileobj(
             error_code="CORRUPT_ZIP",
         )
 
+    # Tight, gap-free, overlap-free coverage check eliminates orphan LFHs and hidden unindexed data.
+    entries.sort(key=lambda item: item[0])
+    cursor = base_offset
+    for idx, (start_i, candidate_ends_i) in enumerate(entries):
+        if start_i != cursor:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): unregistered gap or overlapping local entry.",
+                error_code="CORRUPT_ZIP",
+            )
+        target_next = entries[idx + 1][0] if idx + 1 < len(entries) else actual_cd_start
+        if target_next not in candidate_ends_i:
+            raise GuardrailError(
+                f"Blocked invalid/corrupt zip archive ({zip_disp}): unregistered data or overlapping entry boundary.",
+                error_code="CORRUPT_ZIP",
+            )
+        cursor = target_next
+
+    if cursor != actual_cd_start:
+        raise GuardrailError(
+            f"Blocked invalid/corrupt zip archive ({zip_disp}): local entries do not tightly fill archive bounds.",
+            error_code="CORRUPT_ZIP",
+        )
+
     fh.seek(0)
     return int(total_entries)
 
 
-def preflight_zip_entry_count(zip_path: Path, max_zip_entries: int, zip_disp: str) -> int:
+def preflight_zip_entry_count(
+    zip_path: Path,
+    max_zip_entries: int,
+    zip_disp: str,
+    *,
+    allow_sfx: bool = True,
+) -> int:
     with open(zip_path, "rb") as fh:
-        return _preflight_zip_fileobj(fh, max_zip_entries, zip_disp)
+        return _preflight_zip_fileobj(fh, max_zip_entries, zip_disp, allow_sfx=allow_sfx)
 
 
 def _spool_member_stream(
@@ -603,7 +735,7 @@ def _scan_office_zip_fileobj(
             f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
             error_code="DISGUISED_ARCHIVE",
         )
-    expected_entries = _preflight_zip_fileobj(fh, budget.max_entries, rel_disp, deadline=budget.deadline)
+    expected_entries = _preflight_zip_fileobj(fh, budget.max_entries, rel_disp, allow_sfx=False, deadline=budget.deadline)
     hits: List[str] = []
     try:
         with zipfile.ZipFile(fh, "r") as zf:
@@ -838,7 +970,7 @@ def safe_extract_zip(
     agent_cfg_count = 0
     build_cfg_count = 0
     zip_disp = format_display_path(zip_path.name, show_names)
-    expected_entries = preflight_zip_entry_count(zip_path, max_zip_entries, zip_disp)
+    expected_entries = preflight_zip_entry_count(zip_path, max_zip_entries, zip_disp, allow_sfx=True)
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:

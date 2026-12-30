@@ -37,9 +37,8 @@ permissions:
 
 jobs:
   sync:
-    # After v1.3.0 is published, replace @v1.3.0 with the published v1.3.0 release commit's full 40-char SHA
-    # (a self-referencing release commit cannot embed its own SHA ahead of time).
-    uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@v1.3.0
+    # Pinned to the published v1.3.0 release commit's full 40-char SHA (immutable supply chain).
+    uses: r3v01nter/gdrive-to-github-action/.github/workflows/sync-reusable.yml@6e22b5f1d9d261d863c5f0713ec7498ba7b25ee2 # v1.3.0
     with:
       target_subdir: ${{ inputs.target_subdir }}
       export_google_docs: ${{ inputs.export_google_docs }}

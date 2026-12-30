@@ -552,6 +552,7 @@ if OUT_MXFER="$(run_pull "toctou_max_transfer" \
   echo "::error::[FAIL] toctou_max_transfer should have failed"
   exit 1
 fi
+printf '%s' "${OUT_MXFER}" | grep -q 'exceeded MAX_RAW_BYTES'
 grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/toctou_max_transfer/gh_out.txt"
 grep -q -- '--max-transfer 100B' "${TMP_ROOT}/toctou_max_transfer/rclone.log"
 assert_creds_cleaned "toctou_max_transfer"
@@ -567,6 +568,7 @@ if OUT_TOCTOU_B="$(run_pull "toctou_post_bytes" \
   echo "::error::[FAIL] toctou_post_bytes should have failed"
   exit 1
 fi
+printf '%s' "${OUT_TOCTOU_B}" | grep -q 'TOCTOU guard'
 grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/toctou_post_bytes/gh_out.txt"
 assert_creds_cleaned "toctou_post_bytes"
 if [ -n "$(find "${TMP_ROOT}/toctou_post_bytes" -maxdepth 1 -name 'gdrive-raw.*' -print -quit)" ]; then
@@ -581,6 +583,7 @@ if OUT_TOCTOU_F="$(run_pull "toctou_post_files" \
   echo "::error::[FAIL] toctou_post_files should have failed"
   exit 1
 fi
+printf '%s' "${OUT_TOCTOU_F}" | grep -q 'TOCTOU guard'
 grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/toctou_post_files/gh_out.txt"
 assert_creds_cleaned "toctou_post_files"
 if [ -n "$(find "${TMP_ROOT}/toctou_post_files" -maxdepth 1 -name 'gdrive-raw.*' -print -quit)" ]; then

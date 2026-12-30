@@ -204,7 +204,12 @@ write_dry_run_summary() {
     echo "| Planned deletions | ${del_count} |"
     [ -n "${confirm_token}" ] && echo "| Snapshot token | \`${confirm_token}\` |"
     echo "| Action taken | None (\`dry_run=true\`; workspace untouched) |"
-    write_deletion_preview_block "${del_count}" "${del_list_tmp}" "${is_private}" "${debug_listing}" "false"
+    if [ "${is_private}" = "true" ] || [ "${debug_listing}" = "true" ]; then
+      write_deletion_preview_block "${del_count}" "${del_list_tmp}" "${is_private}" "${debug_listing}" "false"
+    else
+      echo ""
+      echo "> Privacy guard: Filenames are redacted on public repositories when \`debug_listing=false\`."
+    fi
   } >> "${GITHUB_STEP_SUMMARY}"
 }
 

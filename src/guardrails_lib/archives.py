@@ -555,49 +555,80 @@ def _probe_embedded_gzip_range(
     max_single_bytes: int,
     budget: ScanBudget,
 ) -> bool:
-    """Probabilistically probe a non-zero-offset gzip candidate using a bounded SpooledTemporaryFile."""
+    """Stream-decompress a single RFC 1952 gzip member from gz_abs using zlib, ignoring trailing bytes."""
     gz_len = range_end - gz_abs
     if gz_len < 18:
         return False
-    spool = _spool_file_range(
-        fh,
-        gz_abs,
-        gz_len,
-        rel_disp,
-        max_single_bytes=max_single_bytes,
-        deadline=budget.deadline,
-    )
+
+    out_spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    written = 0
+
+    def _emit_piece(piece: bytes) -> None:
+        nonlocal written
+        if not piece:
+            return
+        written += len(piece)
+        if written > max_single_bytes:
+            raise GuardrailError(
+                f"Blocked oversized archive member ({rel_disp}): exceeded single-entry byte ceiling.",
+                error_code="SIZE_CEILING_EXCEEDED",
+            )
+        budget.consume_bytes(len(piece), rel_disp)
+        out_spool.write(piece)
+
     try:
-        try:
-            with gzip.GzipFile(fileobj=spool, mode="rb") as probe_gz:
-                sample = probe_gz.read(1)
-        except (gzip.BadGzipFile, zlib.error, EOFError, OSError):
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        remaining = gz_len
+        offset = gz_abs
+        while remaining > 0 and not decomp.eof:
+            check_deadline(budget.deadline)
+            to_read = min(STREAM_CHUNK, remaining)
+            fh.seek(offset)
+            chunk = fh.read(to_read)
+            if not chunk:
+                break
+            offset += len(chunk)
+            remaining -= len(chunk)
+            try:
+                piece = decomp.decompress(chunk, STREAM_CHUNK)
+            except zlib.error:
+                return False
+            _emit_piece(piece)
+            while decomp.unconsumed_tail and not decomp.eof:
+                check_deadline(budget.deadline)
+                try:
+                    piece = decomp.decompress(decomp.unconsumed_tail, STREAM_CHUNK)
+                except zlib.error:
+                    return False
+                _emit_piece(piece)
+        if not decomp.eof:
             return False
-        if not sample:
+        try:
+            tail_piece = decomp.flush()
+        except zlib.error:
+            return False
+        _emit_piece(tail_piece)
+        if written == 0:
             return False
         if depth >= MAX_CONTAINER_DEPTH:
             raise GuardrailError(
                 f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
                 error_code="DISGUISED_ARCHIVE",
             )
-        spool.seek(0)
-        try:
-            with gzip.GzipFile(fileobj=spool, mode="rb") as gz:
-                budget.consume_entry(rel_disp)
-                _inspect_member_stream(
-                    gz,
-                    rel_disp,
-                    rel_disp,
-                    hits,
-                    depth=depth + 1,
-                    max_single_bytes=max_single_bytes,
-                    budget=budget,
-                )
-        except (gzip.BadGzipFile, zlib.error, EOFError, OSError):
-            return False
+        budget.consume_entry(rel_disp)
+        out_spool.seek(0)
+        _inspect_spooled_stream(
+            out_spool,
+            rel_disp,
+            rel_disp,
+            hits,
+            depth=depth + 1,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        )
         return True
     finally:
-        spool.close()
+        out_spool.close()
 
 
 def _collect_gz_candidates(
@@ -1177,6 +1208,64 @@ def _spool_member_stream(
         raise
 
 
+def _inspect_spooled_stream(
+    spool: IO[bytes],
+    member_name: str,
+    rel_disp: str,
+    hits: List[str],
+    *,
+    depth: int,
+    max_single_bytes: int,
+    budget: ScanBudget,
+) -> None:
+    """Inspect an already-spooled, budgeted stream for unsupported magics, secrets, and nested containers."""
+    if _fileobj_has_unsupported_archive(spool, deadline=budget.deadline):
+        raise GuardrailError(
+            f"[UNSUPPORTED_ARCHIVE] Blocked unsupported archive inside container: {rel_disp}",
+            error_code="UNSUPPORTED_ARCHIVE",
+        )
+    spool.seek(0)
+    head = spool.read(512)
+    if is_zip_like_fileobj(spool, deadline=budget.deadline):
+        if depth >= MAX_CONTAINER_DEPTH:
+            raise GuardrailError(
+                f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                error_code="DISGUISED_ARCHIVE",
+            )
+        spool.seek(0)
+        nested_hits = _scan_office_zip_fileobj(
+            spool,
+            rel_disp,
+            depth=depth + 1,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        )
+        _merge_hits(hits, nested_hits)
+        return
+
+    # Always run direct content scan first so fake-magic plaintext reports SUSPECTED_SECRET.
+    scan_fileobj_for_secrets(spool, hits, deadline=budget.deadline)
+
+    tar_like = is_tar_suffix(member_name) or has_tar_magic(head)
+    gz_like = head.startswith(GZIP_MAGIC) and (is_gzip_archive(head) or member_name.lower().endswith(".gz"))
+    if tar_like or gz_like:
+        if depth >= MAX_CONTAINER_DEPTH:
+            raise GuardrailError(
+                f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                error_code="DISGUISED_ARCHIVE",
+            )
+        spool.seek(0)
+        nested_hits = _scan_tar_or_gzip_fileobj(
+            spool,
+            rel_disp,
+            is_tar=tar_like,
+            depth=depth + 1,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        )
+        _merge_hits(hits, nested_hits)
+
+
 def _inspect_member_stream(
     src: IO[bytes],
     member_name: str,
@@ -1189,55 +1278,15 @@ def _inspect_member_stream(
 ) -> None:
     spool = _spool_member_stream(src, rel_disp, max_single_bytes=max_single_bytes, budget=budget)
     try:
-        if _fileobj_has_unsupported_archive(spool, deadline=budget.deadline):
-            raise GuardrailError(
-                f"[UNSUPPORTED_ARCHIVE] Blocked unsupported archive inside container: {rel_disp}",
-                error_code="UNSUPPORTED_ARCHIVE",
-            )
-        spool.seek(0)
-        head = spool.read(512)
-        if is_zip_like_fileobj(spool, deadline=budget.deadline):
-            if depth >= MAX_CONTAINER_DEPTH:
-                raise GuardrailError(
-                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
-                    error_code="DISGUISED_ARCHIVE",
-                )
-            spool.seek(0)
-            nested_hits = _scan_office_zip_fileobj(
-                spool,
-                rel_disp,
-                depth=depth + 1,
-                max_single_bytes=max_single_bytes,
-                budget=budget,
-            )
-            for h in nested_hits:
-                if h not in hits:
-                    hits.append(h)
-            return
-
-        # Always run direct content scan first so fake-magic plaintext reports SUSPECTED_SECRET.
-        scan_fileobj_for_secrets(spool, hits, deadline=budget.deadline)
-
-        tar_like = is_tar_suffix(member_name) or has_tar_magic(head)
-        gz_like = head.startswith(GZIP_MAGIC) and (is_gzip_archive(head) or member_name.lower().endswith(".gz"))
-        if tar_like or gz_like:
-            if depth >= MAX_CONTAINER_DEPTH:
-                raise GuardrailError(
-                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
-                    error_code="DISGUISED_ARCHIVE",
-                )
-            spool.seek(0)
-            nested_hits = _scan_tar_or_gzip_fileobj(
-                spool,
-                rel_disp,
-                is_tar=tar_like,
-                depth=depth + 1,
-                max_single_bytes=max_single_bytes,
-                budget=budget,
-            )
-            for h in nested_hits:
-                if h not in hits:
-                    hits.append(h)
+        _inspect_spooled_stream(
+            spool,
+            member_name,
+            rel_disp,
+            hits,
+            depth=depth,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        )
     finally:
         spool.close()
 

@@ -2208,6 +2208,51 @@ class GuardrailsTestSuite(unittest.TestCase):
             self._run_case(setup_7, max_single_bytes=4 * 1024 * 1024, max_unzip_total=1500 * 1024)
         self.assertEqual(ctx7.exception.error_code, "SIZE_CEILING_EXCEEDED")
 
+        # 8. Task #29: >1 MiB non-TLV padding + gzip(secret) + trailing garbage -> SECRET_DETECTED
+        self.assertNotIn(FAKE_GH.encode("utf-8"), gz_secret)
+        def setup_8(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_tail_gz.docx").write_bytes(
+                _build_z64_docx(b"R" * (1050 * 1024) + gz_secret + b"TRAILING_GARBAGE_BYTES")
+            )
+        with self.assertRaises(guardrails.GuardrailError) as ctx8:
+            self._run_case(setup_8, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx8.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx8.exception))
+
+        # 9. Task #29: >1 MiB <HI padding + <HI(b"hdr:" + gzip(secret) + b":end") + trailing <HI record -> SECRET_DETECTED
+        wrapped_gz_hi = (
+            pad_hi_big
+            + _tlv_hi(0x8888, b"hdr:" + gz_secret + b":end")
+            + _tlv_hi(0x7777, b"next_record_payload")
+        )
+        def setup_9(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_hi_wrapped_gz.docx").write_bytes(_build_z64_docx(wrapped_gz_hi))
+        with self.assertRaises(guardrails.GuardrailError) as ctx9:
+            self._run_case(setup_9, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx9.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx9.exception))
+
+        # 10. Task #29: >1 MiB non-TLV padding + gzip(zip_secret) + trailing garbage -> SECRET_DETECTED
+        gz_zip_secret = gzip.compress(zip_secret)
+        self.assertNotIn(FAKE_GH.encode("utf-8"), gz_zip_secret)
+        def setup_10(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_tail_gzzip.docx").write_bytes(
+                _build_z64_docx(b"R" * (1050 * 1024) + gz_zip_secret + b"TAIL")
+            )
+        with self.assertRaises(guardrails.GuardrailError) as ctx10:
+            self._run_case(setup_10, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx10.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx10.exception))
+
+        # 11. Task #29: benign >1 MiB binary containing spurious gzip magic b"\x1f\x8b\x08\x00" passes cleanly
+        fake_gz_noise = b"R" * (1050 * 1024) + b"\x1f\x8b\x08\x00" + _rnd.Random(29).randbytes(4096)
+        def setup_11(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_fake_gz_noise.docx").write_bytes(_build_z64_docx(fake_gz_noise))
+        self.assertEqual(
+            self._run_case(setup_11, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024).staged_count,
+            1,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

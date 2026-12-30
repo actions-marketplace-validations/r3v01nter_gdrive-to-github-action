@@ -130,30 +130,35 @@ jobs:
                   if "jobs" not in data:
                       errors.append(f"[INVALID_YAML] {yp.relative_to(root)} missing jobs")
 
-          # 3b. Enforce 100% outputs parity and least-privilege split between action.yml and sync-reusable.yml
+          # 3b. Enforce 5-way outputs parity and least-privilege split between action.yml and sync-reusable.yml
           action_data = yaml.safe_load((root / "action.yml").read_text(encoding="utf-8"))
           reusable_data = yaml.safe_load((root / ".github/workflows/sync-reusable.yml").read_text(encoding="utf-8"))
           on_block = reusable_data.get("on", reusable_data.get(True, {}))
           action_outputs = set((action_data.get("outputs") or {}).keys())
           wc_outputs = set(((on_block.get("workflow_call") or {}).get("outputs") or {}).keys())
           reusable_jobs = reusable_data.get("jobs") or {}
+          dry_outputs = set(((reusable_jobs.get("sync_dry_run") or {}).get("outputs") or {}).keys())
           direct_outputs = set(((reusable_jobs.get("sync_direct") or {}).get("outputs") or {}).keys())
           pr_outputs = set(((reusable_jobs.get("sync_pr") or {}).get("outputs") or {}).keys())
           if (
               not action_outputs
               or action_outputs != wc_outputs
+              or action_outputs != dry_outputs
               or action_outputs != direct_outputs
               or action_outputs != pr_outputs
           ):
               errors.append(
                   f"[OUTPUTS_DRIFT] action={sorted(action_outputs)} wc={sorted(wc_outputs)} "
-                  f"direct={sorted(direct_outputs)} pr={sorted(pr_outputs)}"
+                  f"dry={sorted(dry_outputs)} direct={sorted(direct_outputs)} pr={sorted(pr_outputs)}"
               )
           top_perms = reusable_data.get("permissions") or {}
           if isinstance(top_perms, dict) and "pull-requests" in top_perms:
               errors.append("[PERM_SCOPE] sync-reusable.yml must not declare top-level pull-requests permissions")
           if top_perms == "write-all":
               errors.append("[PERM_SCOPE] sync-reusable.yml must not declare top-level write-all permissions")
+          dry_perms = (reusable_jobs.get("sync_dry_run") or {}).get("permissions")
+          if dry_perms != {"contents": "read"}:
+              errors.append(f"[PERM_SCOPE] sync_dry_run must have permissions={{'contents': 'read'}}, got {dry_perms!r}")
           direct_perms = (reusable_jobs.get("sync_direct") or {}).get("permissions")
           if direct_perms != {"contents": "write"}:
               errors.append(f"[PERM_SCOPE] sync_direct must have permissions={{'contents': 'write'}}, got {direct_perms!r}")
@@ -167,7 +172,7 @@ jobs:
               if isinstance(jperms, dict) and "id-token" in jperms:
                   errors.append(f"[PERM_SCOPE] sync-reusable.yml job '{jname}' must not declare id-token permission")
 
-          # 3b-ii. Enforce non-secret inputs parity AND full forwarding into sync_direct.with and sync_pr.with
+          # 3b-ii. Enforce non-secret inputs parity AND full forwarding into sync_dry_run.with, sync_direct.with, and sync_pr.with
           secret_backed_inputs = {"gdrive_sa_json", "gdrive_access_token", "gdrive_folder_id", "github_token"}
           all_action_inputs = set((action_data.get("inputs") or {}).keys())
           action_inputs = all_action_inputs - secret_backed_inputs
@@ -177,7 +182,7 @@ jobs:
                   f"[INPUTS_DRIFT] action_only={sorted(action_inputs - wc_inputs)} "
                   f"reusable_only={sorted(wc_inputs - action_inputs)}"
               )
-          for jname in ("sync_direct", "sync_pr"):
+          for jname in ("sync_dry_run", "sync_direct", "sync_pr"):
               jsteps = (reusable_jobs.get(jname) or {}).get("steps") or []
               sync_step = next((st for st in jsteps if st.get("id") == "sync_action"), None)
               if not sync_step:
@@ -247,6 +252,40 @@ jobs:
           tar -xzf "${AL_DIR}/${AL_TAR}" -C "${AL_DIR}" actionlint
           "${AL_DIR}/actionlint" .github/workflows/*.yml examples/*.yml
           echo "[PASS] actionlint: workflows and examples clean."
+
+      - name: Run pinned zizmor security audit on workflows and action.yml
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZZ_VER="v1.34.0"
+          case "$(uname -m)" in
+            x86_64|amd64)
+              ZZ_TARGET="x86_64-unknown-linux-gnu"
+              ZZ_SHA256="00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50"
+              ;;
+            aarch64|arm64)
+              ZZ_TARGET="aarch64-unknown-linux-gnu"
+              ZZ_SHA256="c150b694fae62a0e7f543dfac0ddb3d2662a2016d3948e5fb7c15ac28212f75f"
+              ;;
+            *)
+              echo "::error::Unsupported arch $(uname -m) for zizmor"
+              exit 1
+              ;;
+          esac
+          ZZ_TAR="zizmor-${ZZ_TARGET}.tar.gz"
+          ZZ_DIR="${RUNNER_TEMP}/zizmor"
+          mkdir -p "${ZZ_DIR}"
+          curl -fsSL --retry 3 --max-time 60 \
+            "https://github.com/zizmorcore/zizmor/releases/download/${ZZ_VER}/${ZZ_TAR}" \
+            -o "${ZZ_DIR}/${ZZ_TAR}"
+          echo "${ZZ_SHA256}  ${ZZ_DIR}/${ZZ_TAR}" | sha256sum -c -
+          tar -xzf "${ZZ_DIR}/${ZZ_TAR}" -C "${ZZ_DIR}"
+          ZZ_BIN="$(find "${ZZ_DIR}" -type f -name zizmor | head -n 1)"
+          [ -n "${ZZ_BIN}" ] || { echo "::error::zizmor binary not found in archive"; exit 1; }
+          chmod +x "${ZZ_BIN}"
+          "${ZZ_BIN}" --version
+          "${ZZ_BIN}" --offline .github/workflows action.yml
+          echo "[PASS] zizmor ${ZZ_VER} (${ZZ_TARGET}): workflows and action.yml audited."
 
       - name: Run bash -n and ShellCheck on shell scripts
         shell: bash

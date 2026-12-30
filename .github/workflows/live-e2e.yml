@@ -5,6 +5,8 @@ name: Live E2E (Manual Sandbox)
 # 2. Restrict deployment branches to `main`.
 # 3. Store dedicated read-only secrets (`E2E_GDRIVE_SA_JSON`, `E2E_GDRIVE_FOLDER_ID`)
 #    on the `e2e-sandbox` environment (never grant write access to personal Drive folders).
+# 4. For optional `auth_mode: wif`, configure `GCP_WIF_PROVIDER` and `GCP_SERVICE_ACCOUNT`
+#    variables on `e2e-sandbox` (scoped to `drive.readonly` only).
 
 on:
   workflow_dispatch:
@@ -17,10 +19,25 @@ on:
         options:
           - pr
           - direct
+      auth_mode:
+        description: "Authentication mode to verify (sa_json or keyless wif dry-run)"
+        required: false
+        default: "sa_json"
+        type: choice
+        options:
+          - sa_json
+          - wif
+      gdrive_team_drive_id:
+        description: "Optional Google Shared Drive (Team Drive) ID for sandbox testing"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
 
 jobs:
   check-secrets:
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.ref == 'refs/heads/main' && inputs.auth_mode == 'sa_json' }}
     runs-on: ubuntu-latest
     environment: e2e-sandbox
     timeout-minutes: 5
@@ -41,11 +58,11 @@ jobs:
             echo "[INFO] Sandbox E2E secrets detected; proceeding on isolated branch."
           else
             echo "configured=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::Live E2E skipped: configure repository secrets E2E_GDRIVE_SA_JSON and E2E_GDRIVE_FOLDER_ID to run."
+            echo "::notice::Live E2E skipped: configure e2e-sandbox secrets E2E_GDRIVE_SA_JSON and E2E_GDRIVE_FOLDER_ID to run."
             {
               echo "### Live E2E — Not Configured"
               echo ""
-              echo "To run this manual sandbox test, configure dedicated read-only secrets:"
+              echo "To run this manual sandbox test, configure dedicated read-only secrets on \`e2e-sandbox\`:"
               echo "- \`E2E_GDRIVE_SA_JSON\`: Service Account JSON key (\`drive.readonly\` on a test folder only)"
               echo "- \`E2E_GDRIVE_FOLDER_ID\`: Dedicated non-sensitive Google Drive test folder ID"
               echo ""
@@ -53,9 +70,81 @@ jobs:
             } >> "${GITHUB_STEP_SUMMARY}"
           fi
 
+  e2e-dry-run:
+    needs: check-secrets
+    if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.auth_mode == 'sa_json' }}
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Dry-run with include/exclude filters (zero write)
+        id: dry_filters
+        uses: ./
+        with:
+          gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
+          target_subdir: "e2e/sandbox"
+          include_patterns: "**/*.md,**/*.txt,**/*.csv"
+          exclude_patterns: "drafts/**,*.tmp"
+          dry_run: "true"
+          mirror_delete: "false"
+          debug_listing: "false"
+          github_token: ${{ github.token }}
+
+      - name: Dry-run with mirror_delete PREVIEW (zero write)
+        id: dry_mirror
+        uses: ./
+        with:
+          gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
+          gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
+          target_subdir: "e2e/sandbox"
+          dry_run: "true"
+          mirror_delete: "true"
+          confirm_mirror_delete: "PREVIEW"
+          debug_listing: "false"
+          github_token: ${{ github.token }}
+
+      - name: Assert dry-run outputs and clean worktree
+        if: always()
+        env:
+          F_OUTCOME: ${{ steps.dry_filters.outcome }}
+          F_CHANGES: ${{ steps.dry_filters.outputs.has_changes }}
+          F_ERR: ${{ steps.dry_filters.outputs.error_code }}
+          M_OUTCOME: ${{ steps.dry_mirror.outcome }}
+          M_CHANGES: ${{ steps.dry_mirror.outputs.has_changes }}
+          M_TOKEN: ${{ steps.dry_mirror.outputs.delete_snapshot_token }}
+          M_ERR: ${{ steps.dry_mirror.outputs.error_code }}
+        run: |
+          set -euo pipefail
+          DIRTY="$(git status --porcelain --untracked-files=all)"
+          {
+            echo "### Live E2E Result (dry-run, contents: read)"
+            echo ""
+            echo "| Check | Outcome | \`has_changes\` | \`delete_snapshot_token\` | \`error_code\` |"
+            echo "| :--- | :--- | :--- | :--- | :--- |"
+            echo "| filters | \`${F_OUTCOME}\` | \`${F_CHANGES}\` | — | \`${F_ERR}\` |"
+            echo "| mirror preview | \`${M_OUTCOME}\` | \`${M_CHANGES}\` | \`${M_TOKEN}\` | \`${M_ERR}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          [ "${F_OUTCOME}" = "success" ] || { echo "::error::dry_filters failed (${F_ERR})."; exit 1; }
+          [ "${F_CHANGES}" = "false" ] || { echo "::error::dry_filters mutated state."; exit 1; }
+          [ "${M_OUTCOME}" = "success" ] || { echo "::error::dry_mirror failed (${M_ERR})."; exit 1; }
+          [ "${M_CHANGES}" = "false" ] || { echo "::error::dry_mirror mutated state."; exit 1; }
+          [[ "${M_TOKEN}" =~ ^DELETE:[0-9]+:[0-9a-f]{64}$ ]] || { echo "::error::Invalid dry-run snapshot token: ${M_TOKEN}"; exit 1; }
+          [ -z "${DIRTY}" ] || { echo "::error::Worktree was modified during dry_run: ${DIRTY}"; exit 1; }
+
   e2e-direct:
     needs: check-secrets
-    if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'direct' }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.auth_mode == 'sa_json' && inputs.run_mode == 'direct' }}
     runs-on: ubuntu-latest
     environment: e2e-sandbox
     timeout-minutes: 15
@@ -99,6 +188,7 @@ jobs:
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
           target_subdir: "e2e/sandbox"
           target_branch: ${{ env.SANDBOX_BRANCH }}
           unzip_archives: "true"
@@ -179,7 +269,7 @@ jobs:
 
   e2e-pr:
     needs: check-secrets
-    if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.run_mode == 'pr' }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.check-secrets.outputs.configured == 'true' && inputs.auth_mode == 'sa_json' && inputs.run_mode == 'pr' }}
     runs-on: ubuntu-latest
     environment: e2e-sandbox
     timeout-minutes: 15
@@ -189,6 +279,7 @@ jobs:
     env:
       SANDBOX_BRANCH: e2e/sandbox-${{ github.run_id }}-${{ github.run_attempt }}
       PR_BRANCH: e2e/pr-${{ github.run_id }}-${{ github.run_attempt }}
+      EXPECTED_PR_TITLE: "chore(e2e): sandbox PR (${{ github.run_id }}-${{ github.run_attempt }})"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,9 +316,12 @@ jobs:
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
           target_subdir: "e2e/sandbox"
           target_branch: ${{ env.SANDBOX_BRANCH }}
           pr_branch: ${{ env.PR_BRANCH }}
+          pr_title: ${{ env.EXPECTED_PR_TITLE }}
+          pr_labels: "sync,e2e"
           unzip_archives: "true"
           export_google_docs: "true"
           push_mode: "pr"
@@ -247,9 +341,12 @@ jobs:
         with:
           gdrive_sa_json: ${{ secrets.E2E_GDRIVE_SA_JSON }}
           gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
           target_subdir: "e2e/sandbox"
           target_branch: ${{ env.SANDBOX_BRANCH }}
           pr_branch: ${{ env.PR_BRANCH }}
+          pr_title: ${{ env.EXPECTED_PR_TITLE }}
+          pr_labels: "sync,e2e"
           unzip_archives: "true"
           export_google_docs: "true"
           push_mode: "pr"
@@ -257,9 +354,10 @@ jobs:
           mirror_delete: "false"
           github_token: ${{ github.token }}
 
-      - name: Assert idempotency and write E2E summary
+      - name: Assert idempotency, PR title, and write E2E summary
         if: always()
         env:
+          GH_TOKEN: ${{ github.token }}
           R1_OUTCOME: ${{ steps.run1.outcome }}
           R1_CHANGES: ${{ steps.run1.outputs.has_changes }}
           R1_PR: ${{ steps.run1.outputs.pr_url }}
@@ -286,6 +384,11 @@ jobs:
           fi
           if [ -z "${R1_PR}" ] || [[ ! "${R1_PR}" =~ ^https:// ]]; then
             echo "::error::Expected Run 1 pr_url to be a non-empty https:// URL, got '${R1_PR}'."
+            exit 1
+          fi
+          ACTUAL_TITLE="$(gh pr view "${R1_PR}" --json title --jq '.title')"
+          if [ "${ACTUAL_TITLE}" != "${EXPECTED_PR_TITLE}" ]; then
+            echo "::error::Expected PR title '${EXPECTED_PR_TITLE}', got '${ACTUAL_TITLE}'."
             exit 1
           fi
           if [ "${R2_OUTCOME}" != "success" ]; then
@@ -353,3 +456,81 @@ jobs:
           if [ "${PR_STATUS}" = "failed" ] || [ "${PR_BR_STATUS}" = "failed" ] || [ "${SB_BR_STATUS}" = "failed" ]; then
             exit 1
           fi
+
+  # Strictly isolated job: only e2e-wif declares id-token: write so OIDC scope never leaks to write-capable jobs.
+  e2e-wif:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.auth_mode == 'wif' }}
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check WIF sandbox configuration
+        id: check_wif
+        env:
+          HAS_PROVIDER: ${{ vars.GCP_WIF_PROVIDER != '' }}
+          HAS_SA: ${{ vars.GCP_SERVICE_ACCOUNT != '' }}
+          HAS_FOLDER: ${{ secrets.E2E_GDRIVE_FOLDER_ID != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_PROVIDER}" = "true" ] && [ "${HAS_SA}" = "true" ] && [ "${HAS_FOLDER}" = "true" ]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::WIF E2E skipped: configure GCP_WIF_PROVIDER, GCP_SERVICE_ACCOUNT, and E2E_GDRIVE_FOLDER_ID on e2e-sandbox."
+          fi
+
+      - name: Checkout repository (read-only)
+        if: ${{ steps.check_wif.outputs.configured == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Mint short-lived read-only Google Drive access token
+        id: gcp_auth
+        if: ${{ steps.check_wif.outputs.configured == 'true' }}
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: "access_token"
+          access_token_scopes: "https://www.googleapis.com/auth/drive.readonly"
+          create_credentials_file: false
+
+      - name: Dry-run root Action with keyless WIF token
+        id: wif_sync
+        if: ${{ steps.check_wif.outputs.configured == 'true' }}
+        uses: ./
+        with:
+          gdrive_access_token: ${{ steps.gcp_auth.outputs.access_token }}
+          gdrive_folder_id: ${{ secrets.E2E_GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
+          target_subdir: "e2e/sandbox"
+          dry_run: "true"
+          mirror_delete: "false"
+          debug_listing: "false"
+          github_token: ${{ github.token }}
+
+      - name: Assert WIF dry-run result
+        if: ${{ always() && steps.check_wif.outputs.configured == 'true' }}
+        env:
+          OUTCOME: ${{ steps.wif_sync.outcome }}
+          HAS_CHANGES: ${{ steps.wif_sync.outputs.has_changes }}
+          STAGED_COUNT: ${{ steps.wif_sync.outputs.staged_count }}
+          ERROR_CODE: ${{ steps.wif_sync.outputs.error_code }}
+        run: |
+          set -euo pipefail
+          DIRTY="$(git status --porcelain --untracked-files=all)"
+          {
+            echo "### Live E2E Result (WIF dry-run, contents: read + id-token: write)"
+            echo ""
+            echo "| Outcome | \`has_changes\` | \`staged_count\` | \`error_code\` |"
+            echo "| :--- | :--- | :--- | :--- |"
+            echo "| \`${OUTCOME}\` | \`${HAS_CHANGES}\` | \`${STAGED_COUNT}\` | \`${ERROR_CODE}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          [ "${OUTCOME}" = "success" ] || { echo "::error::WIF dry-run failed (${ERROR_CODE})."; exit 1; }
+          [ "${HAS_CHANGES}" = "false" ] || { echo "::error::WIF dry-run mutated state."; exit 1; }
+          [ -z "${DIRTY}" ] || { echo "::error::Worktree was modified during WIF dry-run: ${DIRTY}"; exit 1; }

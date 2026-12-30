@@ -24,7 +24,7 @@ on:
         type: string
         default: ""
       dry_run:
-        description: "Run validate, pull, guardrails, and read-only diff/summary without modifying the repo or opening a PR."
+        description: "Run validate, pull, guardrails, and read-only diff/summary in contents: read isolation without modifying the repo or opening a PR."
         required: false
         type: boolean
         default: false
@@ -128,47 +128,71 @@ on:
     outputs:
       has_changes:
         description: "'true' if a commit was created and pushed, otherwise 'false'."
-        value: ${{ jobs.sync_direct.outputs.has_changes || jobs.sync_pr.outputs.has_changes }}
+        value: ${{ jobs.sync_dry_run.outputs.has_changes || jobs.sync_direct.outputs.has_changes || jobs.sync_pr.outputs.has_changes }}
       delivered_branch:
         description: "Branch name that received the commit (when has_changes='true') or matched PR branch."
-        value: ${{ jobs.sync_direct.outputs.delivered_branch || jobs.sync_pr.outputs.delivered_branch }}
+        value: ${{ jobs.sync_dry_run.outputs.delivered_branch || jobs.sync_direct.outputs.delivered_branch || jobs.sync_pr.outputs.delivered_branch }}
       commit_sha:
         description: "Short SHA of the delivered commit (when has_changes='true') or matching PR commit."
-        value: ${{ jobs.sync_direct.outputs.commit_sha || jobs.sync_pr.outputs.commit_sha }}
+        value: ${{ jobs.sync_dry_run.outputs.commit_sha || jobs.sync_direct.outputs.commit_sha || jobs.sync_pr.outputs.commit_sha }}
       pr_url:
         description: "URL of the opened, updated, or reused Pull Request (when push_mode='pr' and pr_ready='true')."
-        value: ${{ jobs.sync_direct.outputs.pr_url || jobs.sync_pr.outputs.pr_url }}
+        value: ${{ jobs.sync_dry_run.outputs.pr_url || jobs.sync_direct.outputs.pr_url || jobs.sync_pr.outputs.pr_url }}
       staged_count:
         description: "Number of staged files that passed guardrails."
-        value: ${{ jobs.sync_direct.outputs.staged_count || jobs.sync_pr.outputs.staged_count }}
+        value: ${{ jobs.sync_dry_run.outputs.staged_count || jobs.sync_direct.outputs.staged_count || jobs.sync_pr.outputs.staged_count }}
       staged_bytes:
         description: "Total size in bytes of staged files that passed guardrails."
-        value: ${{ jobs.sync_direct.outputs.staged_bytes || jobs.sync_pr.outputs.staged_bytes }}
+        value: ${{ jobs.sync_dry_run.outputs.staged_bytes || jobs.sync_direct.outputs.staged_bytes || jobs.sync_pr.outputs.staged_bytes }}
       ignored_count:
         description: "Number of staged files skipped by .gitignore during git add."
-        value: ${{ jobs.sync_direct.outputs.ignored_count || jobs.sync_pr.outputs.ignored_count }}
+        value: ${{ jobs.sync_dry_run.outputs.ignored_count || jobs.sync_direct.outputs.ignored_count || jobs.sync_pr.outputs.ignored_count }}
       planned_deletions:
         description: "Planned deletion count when mirror_delete=true."
-        value: ${{ jobs.sync_direct.outputs.planned_deletions || jobs.sync_pr.outputs.planned_deletions }}
+        value: ${{ jobs.sync_dry_run.outputs.planned_deletions || jobs.sync_direct.outputs.planned_deletions || jobs.sync_pr.outputs.planned_deletions }}
       delete_snapshot_token:
         description: "Two-phase full-state deletion snapshot token (DELETE:<count>:<sha256_64>) when mirror_delete=true."
-        value: ${{ jobs.sync_direct.outputs.delete_snapshot_token || jobs.sync_pr.outputs.delete_snapshot_token }}
+        value: ${{ jobs.sync_dry_run.outputs.delete_snapshot_token || jobs.sync_direct.outputs.delete_snapshot_token || jobs.sync_pr.outputs.delete_snapshot_token }}
       error_code:
         description: "Machine-readable error code when a step fails closed (empty string on success)."
-        value: ${{ jobs.sync_direct.outputs.error_code || jobs.sync_pr.outputs.error_code }}
+        value: ${{ jobs.check_mode.outputs.error_code || jobs.sync_dry_run.outputs.error_code || jobs.sync_direct.outputs.error_code || jobs.sync_pr.outputs.error_code }}
 
-# No top-level permissions: each job declares its own least-privilege scope so direct runs never hold pull-requests: write.
-concurrency:
-  group: gdrive-sync-${{ github.repository }}-${{ inputs.push_mode == 'pr' && format('pr-{0}', inputs.pr_branch || inputs.target_subdir || 'default') || (inputs.target_branch || github.ref_name) }}
-  cancel-in-progress: false
-
+# No top-level permissions: each job declares its own least-privilege scope so
+# dry-run runs hold only contents: read and direct runs never hold pull-requests: write.
 jobs:
-  sync_direct:
-    if: ${{ inputs.push_mode != 'pr' }}
+  check_mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      error_code: ${{ steps.check.outputs.error_code }}
+    steps:
+      - name: Enforce exact lowercase push_mode
+        id: check
+        env:
+          RAW_PUSH_MODE: ${{ inputs.push_mode }}
+        run: |
+          set -euo pipefail
+          case "${RAW_PUSH_MODE}" in
+            ""|direct|pr) ;;
+            *)
+              SAFE_MODE="$(printf '%s' "${RAW_PUSH_MODE}" | python3 -c 'import re, sys; s = sys.stdin.read().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"); s = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", s); sys.stdout.write(s)')"
+              echo "error_code=INVALID_INPUT" >> "${GITHUB_OUTPUT}"
+              echo "::error::Invalid push_mode='${SAFE_MODE}' (expected exact lowercase 'direct' or 'pr')."
+              exit 1
+              ;;
+          esac
+
+  sync_dry_run:
+    needs: [check_mode]
+    if: ${{ !failure() && inputs.dry_run == true && (inputs.push_mode == '' || inputs.push_mode == 'direct' || inputs.push_mode == 'pr') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
-      contents: write
+      contents: read
+    concurrency:
+      group: gdrive-sync-dry-run-${{ github.repository }}-${{ inputs.target_subdir || 'default' }}
+      cancel-in-progress: false
     env:
       VAR_TARGET_SUBDIR: ${{ vars.TARGET_SUBDIR }}
     outputs:
@@ -181,25 +205,9 @@ jobs:
       ignored_count: ${{ steps.sync_action.outputs.ignored_count }}
       planned_deletions: ${{ steps.sync_action.outputs.planned_deletions }}
       delete_snapshot_token: ${{ steps.sync_action.outputs.delete_snapshot_token }}
-      error_code: ${{ steps.sync_action.outputs.error_code || steps.check_mode.outputs.error_code }}
+      error_code: ${{ steps.sync_action.outputs.error_code || needs.check_mode.outputs.error_code }}
     steps:
-      - name: Enforce exact lowercase push_mode for direct job
-        id: check_mode
-        env:
-          RAW_PUSH_MODE: ${{ inputs.push_mode }}
-        run: |
-          set -euo pipefail
-          case "${RAW_PUSH_MODE}" in
-            ""|direct) ;;
-            *)
-              SAFE_MODE="$(printf '%s' "${RAW_PUSH_MODE}" | python3 -c 'import re, sys; s = sys.stdin.read().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"); s = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", s); sys.stdout.write(s)')"
-              echo "error_code=INVALID_INPUT" >> "${GITHUB_OUTPUT}"
-              echo "::error::Invalid push_mode='${SAFE_MODE}' for sync_direct (expected exact lowercase 'direct' or 'pr')."
-              exit 1
-              ;;
-          esac
-
-      - name: Checkout repository
+      - name: Checkout repository (read-only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.target_branch }}
@@ -208,11 +216,74 @@ jobs:
           token: ${{ secrets.GH_TOKEN || github.token }}
 
       # Cross-repo workflow_call runs inside the caller's checkout where `./` points to the caller repo,
-      # so invoke this repository's root composite Action directly.
-      # Pinned to the frozen v1.2.1 runtime commit (action.yml and src/ are byte-for-byte identical to v1.2.1).
+      # so invoke this repository's root composite Action directly (pinned to frozen SHA on release Commit B).
+      - name: Dry-run Google Drive sync
+        id: sync_action
+        uses: r3v01nter/gdrive-to-github-action@main
+        with:
+          gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
+          gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}
+          gdrive_folder_id: ${{ secrets.GDRIVE_FOLDER_ID }}
+          gdrive_team_drive_id: ${{ inputs.gdrive_team_drive_id }}
+          include_patterns: ${{ inputs.include_patterns }}
+          exclude_patterns: ${{ inputs.exclude_patterns }}
+          dry_run: ${{ inputs.dry_run }}
+          target_subdir: ${{ inputs.target_subdir }}
+          target_branch: ${{ inputs.target_branch }}
+          pr_branch: ${{ inputs.pr_branch }}
+          pr_title: ${{ inputs.pr_title }}
+          pr_labels: ${{ inputs.pr_labels }}
+          unzip_archives: ${{ inputs.unzip_archives }}
+          export_google_docs: ${{ inputs.export_google_docs }}
+          google_docs_export_formats: ${{ inputs.google_docs_export_formats }}
+          push_mode: ${{ inputs.push_mode }}
+          commit_message: ${{ inputs.commit_message }}
+          debug_listing: ${{ inputs.debug_listing }}
+          skip_nested_zips: ${{ inputs.skip_nested_zips }}
+          allow_agent_config_files: ${{ inputs.allow_agent_config_files }}
+          allow_build_config_files: ${{ inputs.allow_build_config_files }}
+          mirror_delete: ${{ inputs.mirror_delete }}
+          confirm_mirror_delete: ${{ inputs.confirm_mirror_delete }}
+          max_age: ${{ inputs.max_age }}
+          exempt_github_token_sha256: ${{ inputs.exempt_github_token_sha256 }}
+          github_token: ${{ secrets.GH_TOKEN || github.token }}
+
+  sync_direct:
+    needs: [check_mode]
+    if: ${{ !failure() && inputs.dry_run != true && inputs.push_mode != 'pr' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    concurrency:
+      group: gdrive-sync-${{ github.repository }}-${{ inputs.target_branch || github.ref_name }}
+      cancel-in-progress: false
+    env:
+      VAR_TARGET_SUBDIR: ${{ vars.TARGET_SUBDIR }}
+    outputs:
+      has_changes: ${{ steps.sync_action.outputs.has_changes }}
+      delivered_branch: ${{ steps.sync_action.outputs.delivered_branch }}
+      commit_sha: ${{ steps.sync_action.outputs.commit_sha }}
+      pr_url: ${{ steps.sync_action.outputs.pr_url }}
+      staged_count: ${{ steps.sync_action.outputs.staged_count }}
+      staged_bytes: ${{ steps.sync_action.outputs.staged_bytes }}
+      ignored_count: ${{ steps.sync_action.outputs.ignored_count }}
+      planned_deletions: ${{ steps.sync_action.outputs.planned_deletions }}
+      delete_snapshot_token: ${{ steps.sync_action.outputs.delete_snapshot_token }}
+      error_code: ${{ steps.sync_action.outputs.error_code || needs.check_mode.outputs.error_code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 10
+          persist-credentials: false
+          token: ${{ secrets.GH_TOKEN || github.token }}
+
+      # Pinned to frozen SHA on release Commit B.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@3bc31af44de3767bfee290715044b6cdfffa6ade # v1.2.1
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}
@@ -242,12 +313,16 @@ jobs:
           github_token: ${{ secrets.GH_TOKEN || github.token }}
 
   sync_pr:
-    if: ${{ inputs.push_mode == 'pr' }}
+    needs: [check_mode]
+    if: ${{ !failure() && inputs.dry_run != true && inputs.push_mode == 'pr' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: write
       pull-requests: write
+    concurrency:
+      group: gdrive-sync-${{ github.repository }}-pr-${{ inputs.pr_branch || inputs.target_subdir || 'default' }}
+      cancel-in-progress: false
     env:
       VAR_TARGET_SUBDIR: ${{ vars.TARGET_SUBDIR }}
     outputs:
@@ -260,21 +335,8 @@ jobs:
       ignored_count: ${{ steps.sync_action.outputs.ignored_count }}
       planned_deletions: ${{ steps.sync_action.outputs.planned_deletions }}
       delete_snapshot_token: ${{ steps.sync_action.outputs.delete_snapshot_token }}
-      error_code: ${{ steps.sync_action.outputs.error_code || steps.check_mode.outputs.error_code }}
+      error_code: ${{ steps.sync_action.outputs.error_code || needs.check_mode.outputs.error_code }}
     steps:
-      - name: Enforce exact lowercase push_mode for PR job
-        id: check_mode
-        env:
-          RAW_PUSH_MODE: ${{ inputs.push_mode }}
-        run: |
-          set -euo pipefail
-          if [ "${RAW_PUSH_MODE}" != "pr" ]; then
-            SAFE_MODE="$(printf '%s' "${RAW_PUSH_MODE}" | python3 -c 'import re, sys; s = sys.stdin.read().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"); s = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", s); sys.stdout.write(s)')"
-            echo "error_code=INVALID_INPUT" >> "${GITHUB_OUTPUT}"
-            echo "::error::Invalid push_mode='${SAFE_MODE}' for sync_pr (expected exact lowercase 'pr')."
-            exit 1
-          fi
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -283,10 +345,10 @@ jobs:
           persist-credentials: false
           token: ${{ secrets.GH_TOKEN || github.token }}
 
-      # Pinned to the frozen v1.2.1 runtime commit (action.yml and src/ are byte-for-byte identical to v1.2.1).
+      # Pinned to frozen SHA on release Commit B.
       - name: Sync Google Drive folder
         id: sync_action
-        uses: r3v01nter/gdrive-to-github-action@3bc31af44de3767bfee290715044b6cdfffa6ade # v1.2.1
+        uses: r3v01nter/gdrive-to-github-action@main
         with:
           gdrive_sa_json: ${{ secrets.GDRIVE_SA_JSON }}
           gdrive_access_token: ${{ secrets.GDRIVE_ACCESS_TOKEN }}

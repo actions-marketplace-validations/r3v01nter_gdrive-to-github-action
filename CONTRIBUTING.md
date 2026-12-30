@@ -14,10 +14,19 @@ bash tests/test_deliver.sh
 ```
 
 Dual-architecture CI (`.github/workflows/ci.yml`) additionally runs:
-- YAML/schema/secret-hygiene/input-forwarding checks
-- Pinned `actionlint v1.7.12`
-- `bash -n` and `shellcheck --severity=warning`
-- Live `rclone v1.76.1` SHA-256 verification and `:local:` filter integration tests on both `ubuntu-latest` (AMD64) and `ubuntu-24.04-arm` (ARM64)
+- YAML/schema/secret-hygiene/5-way outputs & 3-job input-forwarding checks
+- Pinned `actionlint v1.7.12` and SHA-256-verified `zizmor v1.34.0`
+- `bash -n` and `shellcheck --severity=warning` (including `src/deliver_lib/*.sh`)
+- Live `rclone v1.76.1` SHA-256 verification and `:local:` filter integration tests (via `src/filter_rules.py`) on both `ubuntu-latest` (AMD64) and `ubuntu-24.04-arm` (ARM64)
+
+Weekly supply-chain hygiene is automated via `.github/dependabot.yml` (`github-actions`) and `.github/workflows/scorecard.yml` (OpenSSF Scorecard). Release tags matching `v*.*.*` are protected by an active repository ruleset.
+
+## Module Layout
+
+- `src/validate.sh` & `src/pull.sh` — option validation and SHA-256-pinned `rclone` pulling.
+- `src/filter_rules.py` — shared parser/validator/compiler for `include_patterns` / `exclude_patterns`.
+- `src/guardrails.py` & `src/guardrails_lib/` — facade and modular archive/metadata/secret/path firewall.
+- `src/deliver.sh` & `src/deliver_lib/` — slim orchestration layer plus `common.sh`, `push.sh`, `pr.sh`, and `helpers.py`.
 
 ## Two-Step Immutable SHA Release Process
 

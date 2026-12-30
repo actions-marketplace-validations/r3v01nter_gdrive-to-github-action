@@ -349,6 +349,277 @@ def _check_metadata_budget(
         )
 
 
+def _spool_file_range(
+    fh: IO[bytes],
+    start: int,
+    length: int,
+    rel_disp: str,
+    *,
+    max_single_bytes: int,
+    deadline: Optional[float] = None,
+) -> tempfile.SpooledTemporaryFile[bytes]:
+    """Copy [start, start + length) in STREAM_CHUNK pieces into a 1 MiB-spooled temp file."""
+    if length > max_single_bytes:
+        raise GuardrailError(
+            f"Blocked oversized archive metadata ({rel_disp}): exceeded single-entry byte ceiling.",
+            error_code="SIZE_CEILING_EXCEEDED",
+        )
+    spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    try:
+        remaining = length
+        offset = start
+        while remaining > 0:
+            check_deadline(deadline)
+            to_read = min(STREAM_CHUNK, remaining)
+            fh.seek(offset)
+            buf = fh.read(to_read)
+            if not buf:
+                break
+            offset += len(buf)
+            remaining -= len(buf)
+            spool.write(buf)
+        spool.seek(0)
+        return spool
+    except Exception:
+        spool.close()
+        raise
+
+
+def _try_parse_stream_tlvs(
+    fh: IO[bytes],
+    start: int,
+    length: int,
+    *,
+    max_entries: int,
+    deadline: Optional[float] = None,
+) -> Optional[List[Tuple[int, int]]]:
+    """Zero-copy probe for APPNOTE 4.4.14 (<HI) or standard (<HH) TLV records filling length exactly."""
+    if length <= 0:
+        return None
+    end = start + length
+    for fmt, hdr_size in (("<HI", 6), ("<HH", 4)):
+        pos = start
+        count = 0
+        out: List[Tuple[int, int]] = []
+        valid = True
+        while pos < end:
+            check_deadline(deadline)
+            count += 1
+            if count > max_entries or pos + hdr_size > end:
+                valid = False
+                break
+            hdr = _read_at(fh, pos, hdr_size)
+            if len(hdr) != hdr_size:
+                valid = False
+                break
+            _hdr_id, pay_len = struct.unpack_from(fmt, hdr, 0)
+            pay_start = pos + hdr_size
+            if pay_start + pay_len > end:
+                valid = False
+                break
+            out.append((pay_start, pay_len))
+            pos = pay_start + pay_len
+        if valid and pos == end and out:
+            return out
+    return None
+
+
+def _range_contains_any(
+    fh: IO[bytes],
+    start: int,
+    length: int,
+    needles: Tuple[bytes, ...],
+    *,
+    deadline: Optional[float] = None,
+) -> bool:
+    remaining = length
+    offset = start
+    tail = b""
+    while remaining > 0:
+        check_deadline(deadline)
+        to_read = min(CHUNK_BYTES, remaining)
+        fh.seek(offset)
+        chunk = fh.read(to_read)
+        if not chunk:
+            break
+        offset += len(chunk)
+        remaining -= len(chunk)
+        buf = tail + chunk
+        for nd in needles:
+            if nd in buf:
+                return True
+        tail = buf[-_ZIP_SNIFF_OVERLAP:] if len(buf) > _ZIP_SNIFF_OVERLAP else buf
+    return False
+
+
+def _merge_hits(target: List[str], incoming: List[str]) -> None:
+    for item in incoming:
+        if item not in target:
+            target.append(item)
+
+
+def _scan_embedded_container_range(
+    fh: IO[bytes],
+    range_start: int,
+    range_len: int,
+    rel_disp: str,
+    hits: List[str],
+    *,
+    depth: int,
+    max_single_bytes: int,
+    budget: ScanBudget,
+) -> bool:
+    """Spool [range_start, range_start + range_len) and recursively scan if it is a ZIP/GZIP/TAR container."""
+    if range_len < 12:
+        return False
+    spool = _spool_file_range(
+        fh,
+        range_start,
+        range_len,
+        rel_disp,
+        max_single_bytes=max_single_bytes,
+        deadline=budget.deadline,
+    )
+    try:
+        head = spool.read(512)
+        spool.seek(0)
+        if is_zip_like_fileobj(spool, deadline=budget.deadline):
+            if depth >= MAX_CONTAINER_DEPTH:
+                raise GuardrailError(
+                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                    error_code="DISGUISED_ARCHIVE",
+                )
+            spool.seek(0)
+            _merge_hits(
+                hits,
+                _scan_office_zip_fileobj(
+                    spool,
+                    rel_disp,
+                    depth=depth + 1,
+                    max_single_bytes=max_single_bytes,
+                    budget=budget,
+                ),
+            )
+            return True
+        if head.startswith(GZIP_MAGIC) and is_gzip_archive(head):
+            if depth >= MAX_CONTAINER_DEPTH:
+                raise GuardrailError(
+                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                    error_code="DISGUISED_ARCHIVE",
+                )
+            spool.seek(0)
+            _merge_hits(
+                hits,
+                _scan_tar_or_gzip_fileobj(
+                    spool,
+                    rel_disp,
+                    is_tar=False,
+                    depth=depth + 1,
+                    max_single_bytes=max_single_bytes,
+                    budget=budget,
+                ),
+            )
+            return True
+        if has_tar_magic(head):
+            if depth >= MAX_CONTAINER_DEPTH:
+                raise GuardrailError(
+                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                    error_code="DISGUISED_ARCHIVE",
+                )
+            spool.seek(0)
+            _merge_hits(
+                hits,
+                _scan_tar_or_gzip_fileobj(
+                    spool,
+                    rel_disp,
+                    is_tar=True,
+                    depth=depth + 1,
+                    max_single_bytes=max_single_bytes,
+                    budget=budget,
+                ),
+            )
+            return True
+        return False
+    finally:
+        spool.close()
+
+
+def _probe_embedded_gzip_range(
+    fh: IO[bytes],
+    gz_abs: int,
+    range_end: int,
+    rel_disp: str,
+    hits: List[str],
+    *,
+    depth: int,
+    max_single_bytes: int,
+    budget: ScanBudget,
+) -> bool:
+    """Probabilistically probe a non-zero-offset gzip candidate using a bounded SpooledTemporaryFile."""
+    gz_len = range_end - gz_abs
+    if gz_len < 18:
+        return False
+    spool = _spool_file_range(
+        fh,
+        gz_abs,
+        gz_len,
+        rel_disp,
+        max_single_bytes=max_single_bytes,
+        deadline=budget.deadline,
+    )
+    try:
+        try:
+            with gzip.GzipFile(fileobj=spool, mode="rb") as probe_gz:
+                sample = probe_gz.read(1)
+        except (gzip.BadGzipFile, zlib.error, EOFError, OSError):
+            return False
+        if not sample:
+            return False
+        if depth >= MAX_CONTAINER_DEPTH:
+            raise GuardrailError(
+                f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
+                error_code="DISGUISED_ARCHIVE",
+            )
+        spool.seek(0)
+        try:
+            with gzip.GzipFile(fileobj=spool, mode="rb") as gz:
+                budget.consume_entry(rel_disp)
+                _inspect_member_stream(
+                    gz,
+                    rel_disp,
+                    rel_disp,
+                    hits,
+                    depth=depth + 1,
+                    max_single_bytes=max_single_bytes,
+                    budget=budget,
+                )
+        except (gzip.BadGzipFile, zlib.error, EOFError, OSError):
+            return False
+        return True
+    finally:
+        spool.close()
+
+
+def _collect_gz_candidates(
+    buf: bytes,
+    buf_base: int,
+    range_start: int,
+    seen: set[int],
+    out: List[int],
+) -> None:
+    s_idx = 0
+    while True:
+        pos = buf.find(b"\x1f\x8b\x08", s_idx)
+        if pos == -1:
+            break
+        if pos + 4 <= len(buf) and (buf[pos + 3] & 0xE0) == 0:
+            gz_abs = buf_base + pos
+            if gz_abs > range_start and gz_abs not in seen:
+                seen.add(gz_abs)
+                out.append(gz_abs)
+        s_idx = pos + 1
+
+
 def _scan_stream_range(
     fh: IO[bytes],
     start: int,
@@ -356,10 +627,11 @@ def _scan_stream_range(
     rel_disp: str,
     hits: List[str],
     *,
+    depth: int,
     max_single_bytes: int,
     budget: ScanBudget,
 ) -> None:
-    """Stream-scan a bounded byte range in CHUNK_BYTES windows with BIN_CHUNK_OVERLAP overlap."""
+    """Stream-scan a bounded byte range in CHUNK_BYTES windows with bounded nested container recursion."""
     if length <= 0:
         return
     if length > max_single_bytes:
@@ -367,9 +639,13 @@ def _scan_stream_range(
             f"Blocked oversized archive metadata ({rel_disp}): exceeded single-entry byte ceiling.",
             error_code="SIZE_CEILING_EXCEEDED",
         )
+    range_end = start + length
     remaining = length
     offset = start
     tail = b""
+    has_zip_sig = False
+    seen_gz: set[int] = set()
+    gz_candidates: List[int] = []
     while remaining > 0:
         check_deadline(budget.deadline)
         to_read = min(CHUNK_BYTES, remaining)
@@ -377,6 +653,7 @@ def _scan_stream_range(
         chunk = fh.read(to_read)
         if not chunk:
             break
+        buf_base = offset - len(tail)
         offset += len(chunk)
         remaining -= len(chunk)
         budget.consume_bytes(len(chunk), rel_disp)
@@ -386,9 +663,94 @@ def _scan_stream_range(
                 f"[UNSUPPORTED_ARCHIVE] Blocked unsupported archive inside container metadata: {rel_disp}",
                 error_code="UNSUPPORTED_ARCHIVE",
             )
+        if not has_zip_sig and (b"PK\x03\x04" in buf or b"PK\x05\x06" in buf or b"PK\x06\x07" in buf):
+            has_zip_sig = True
+        _collect_gz_candidates(buf, buf_base, start, seen_gz, gz_candidates)
         scan_binary_runs(buf, hits, include_ascii=True, deadline=budget.deadline)
         scan_text_for_hits(buf.decode("utf-8", errors="ignore"), hits, deadline=budget.deadline)
         tail = buf[-BIN_CHUNK_OVERLAP:] if len(buf) > BIN_CHUNK_OVERLAP else buf
+
+    if length < 12:
+        return
+
+    # 1. Whole-range container starting at offset 0 (gzip / tar / ZIP).
+    head0 = _read_at(fh, start, min(512, length))
+    if (
+        head0.startswith(ZIP_MAGICS)
+        or (head0.startswith(GZIP_MAGIC) and is_gzip_archive(head0))
+        or has_tar_magic(head0)
+    ):
+        if _scan_embedded_container_range(
+            fh,
+            start,
+            length,
+            rel_disp,
+            hits,
+            depth=depth,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        ):
+            return
+
+    # 2. Zero-copy APPNOTE 4.4.14 (<HI) or standard (<HH) TLV framing scan.
+    scanned_spans: List[Tuple[int, int]] = []
+    tlvs = _try_parse_stream_tlvs(fh, start, length, max_entries=budget.max_entries, deadline=budget.deadline)
+    if tlvs is not None:
+        for pay_start, pay_len in tlvs:
+            if pay_len < 12:
+                continue
+            pay_head = _read_at(fh, pay_start, min(512, pay_len))
+            may_be_container = (
+                pay_head.startswith(ZIP_MAGICS)
+                or (pay_head.startswith(GZIP_MAGIC) and is_gzip_archive(pay_head))
+                or has_tar_magic(pay_head)
+                or (
+                    has_zip_sig
+                    and _range_contains_any(
+                        fh, pay_start, pay_len, (b"PK\x03\x04", b"PK\x05\x06", b"PK\x06\x07"), deadline=budget.deadline
+                    )
+                )
+            )
+            if may_be_container and _scan_embedded_container_range(
+                fh,
+                pay_start,
+                pay_len,
+                rel_disp,
+                hits,
+                depth=depth,
+                max_single_bytes=max_single_bytes,
+                budget=budget,
+            ):
+                scanned_spans.append((pay_start, pay_start + pay_len))
+    elif has_zip_sig:
+        # 3. Non-TLV range carrying ZIP signatures: fail-closed via full container check.
+        if _scan_embedded_container_range(
+            fh,
+            start,
+            length,
+            rel_disp,
+            hits,
+            depth=depth,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        ):
+            return
+
+    # 4. Probe non-zero-offset gzip candidates not already covered by a scanned container span.
+    for gz_abs in gz_candidates:
+        check_deadline(budget.deadline)
+        if any(lo <= gz_abs < hi for lo, hi in scanned_spans):
+            continue
+        _probe_embedded_gzip_range(
+            fh,
+            gz_abs,
+            range_end,
+            rel_disp,
+            hits,
+            depth=depth,
+            max_single_bytes=max_single_bytes,
+            budget=budget,
+        )
 
 
 def _preflight_zip_fileobj(
@@ -912,40 +1274,78 @@ def _scan_metadata_bytes(
     scan_binary_runs(raw, hits, include_ascii=True, deadline=budget.deadline)
     scan_text_for_hits(raw.decode("utf-8", errors="ignore"), hits, deadline=budget.deadline)
     if check_containers and len(raw) >= 12:
-        if is_zip_like_fileobj(io.BytesIO(raw), deadline=budget.deadline):
-            if depth >= MAX_CONTAINER_DEPTH:
-                raise GuardrailError(
-                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
-                    error_code="DISGUISED_ARCHIVE",
-                )
-            nested_hits = _scan_office_zip_fileobj(
-                io.BytesIO(raw),
+        bio = io.BytesIO(raw)
+        if (
+            raw.startswith(ZIP_MAGICS)
+            or (raw.startswith(GZIP_MAGIC) and is_gzip_archive(raw))
+            or has_tar_magic(raw)
+        ):
+            if _scan_embedded_container_range(
+                bio,
+                0,
+                len(raw),
                 rel_disp,
-                depth=depth + 1,
+                hits,
+                depth=depth,
+                max_single_bytes=max_single_bytes,
+                budget=budget,
+            ):
+                return raw.startswith(ZIP_MAGICS)
+        scanned_spans: List[Tuple[int, int]] = []
+        has_zip_sig = b"PK\x03\x04" in raw or b"PK\x05\x06" in raw or b"PK\x06\x07" in raw
+        tlvs = _try_parse_stream_tlvs(bio, 0, len(raw), max_entries=budget.max_entries, deadline=budget.deadline)
+        if tlvs is not None:
+            for pay_start, pay_len in tlvs:
+                if pay_len < 12:
+                    continue
+                pay_slice = raw[pay_start : pay_start + pay_len]
+                may_be_container = (
+                    pay_slice.startswith(ZIP_MAGICS)
+                    or (pay_slice.startswith(GZIP_MAGIC) and is_gzip_archive(pay_slice))
+                    or has_tar_magic(pay_slice)
+                    or b"PK\x03\x04" in pay_slice
+                    or b"PK\x05\x06" in pay_slice
+                    or b"PK\x06\x07" in pay_slice
+                )
+                if may_be_container and _scan_embedded_container_range(
+                    bio,
+                    pay_start,
+                    pay_len,
+                    rel_disp,
+                    hits,
+                    depth=depth,
+                    max_single_bytes=max_single_bytes,
+                    budget=budget,
+                ):
+                    scanned_spans.append((pay_start, pay_start + pay_len))
+        elif has_zip_sig:
+            if _scan_embedded_container_range(
+                bio,
+                0,
+                len(raw),
+                rel_disp,
+                hits,
+                depth=depth,
+                max_single_bytes=max_single_bytes,
+                budget=budget,
+            ):
+                return True
+        gz_candidates: List[int] = []
+        _collect_gz_candidates(raw, 0, 0, set(), gz_candidates)
+        for gz_abs in gz_candidates:
+            check_deadline(budget.deadline)
+            if any(lo <= gz_abs < hi for lo, hi in scanned_spans):
+                continue
+            _probe_embedded_gzip_range(
+                bio,
+                gz_abs,
+                len(raw),
+                rel_disp,
+                hits,
+                depth=depth,
                 max_single_bytes=max_single_bytes,
                 budget=budget,
             )
-            for h in nested_hits:
-                if h not in hits:
-                    hits.append(h)
-            return True
-        if raw.startswith(GZIP_MAGIC) and is_gzip_archive(raw):
-            if depth >= MAX_CONTAINER_DEPTH:
-                raise GuardrailError(
-                    f"[DISGUISED_ARCHIVE] Container nesting depth exceeded limit ({MAX_CONTAINER_DEPTH}): {rel_disp}",
-                    error_code="DISGUISED_ARCHIVE",
-                )
-            nested_hits = _scan_tar_or_gzip_fileobj(
-                io.BytesIO(raw),
-                rel_disp,
-                is_tar=False,
-                depth=depth + 1,
-                max_single_bytes=max_single_bytes,
-                budget=budget,
-            )
-            for h in nested_hits:
-                if h not in hits:
-                    hits.append(h)
     return False
 
 
@@ -1013,6 +1413,7 @@ def _scan_office_zip_fileobj(
             length,
             rel_disp,
             hits,
+            depth=depth,
             max_single_bytes=max_single_bytes,
             budget=budget,
         )

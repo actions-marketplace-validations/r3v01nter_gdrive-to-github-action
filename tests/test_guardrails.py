@@ -2084,6 +2084,130 @@ class GuardrailsTestSuite(unittest.TestCase):
             self._run_case(setup_z64_clean, max_single_bytes=512 * 1024, max_unzip_total=8 * 1024 * 1024)
         self.assertEqual(ctx_zcap.exception.error_code, "SIZE_CEILING_EXCEEDED")
 
+    def test_task28_large_zip64_ext_recursive_nested_containers(self):
+        def _tlv_hi(hdr_id: int, payload: bytes) -> bytes:
+            return struct.pack("<HI", hdr_id, len(payload)) + payload
+
+        def _build_z64_docx(z64_ext_data: bytes) -> bytes:
+            fn = b"word/document.xml"
+            data = b"<t>safe</t>"
+            crc = zlib.crc32(data) & 0xFFFFFFFF
+            local_buf = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50, 45, 0x800, 0, 0, 0, crc, len(data), len(data), len(fn), 0,
+            ) + fn + data
+            cd_bytes = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50, 45, 45, 0x800, 0, 0, 0, crc, len(data), len(data),
+                len(fn), 0, 0, 0, 0, 0, 0,
+            ) + fn
+            cd_start = len(local_buf)
+            eocd64_off = cd_start + len(cd_bytes)
+            rec_size = 44 + len(z64_ext_data)
+            eocd64 = struct.pack(
+                "<IQHHIIQQQQ",
+                0x06064B50, rec_size, 45, 45, 0, 0, 1, 1, len(cd_bytes), cd_start,
+            ) + z64_ext_data
+            loc64 = struct.pack("<IIQI", 0x07064B50, 0, eocd64_off, 1)
+            eocd = struct.pack(
+                "<IHHHHIIH",
+                0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0,
+            )
+            return local_buf + cd_bytes + eocd64 + loc64 + eocd
+
+        def _zip_blob(name: str, payload: bytes) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(name, payload)
+            return buf.getvalue()
+
+        secret_bytes = ("tok=" + FAKE_GH).encode("utf-8")
+        pad_hi_big = _tlv_hi(0x9999, b"P" * (1050 * 1024))
+        gz_secret = gzip.compress(secret_bytes)
+        zip_secret = _zip_blob("leak.txt", secret_bytes)
+
+        # 1. >1 MiB ZIP64 ext + <HI padding + <HI record holding gzip(secret) -> SECRET_DETECTED
+        def setup_1(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_hi_gz.docx").write_bytes(_build_z64_docx(pad_hi_big + _tlv_hi(0x8888, gz_secret)))
+        with self.assertRaises(guardrails.GuardrailError) as ctx1:
+            self._run_case(setup_1, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx1.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx1.exception))
+
+        # 2. >1 MiB ZIP64 ext + <HI padding + <HI record holding DEFLATE ZIP(secret) -> SECRET_DETECTED
+        def setup_2(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_hi_zip.docx").write_bytes(_build_z64_docx(pad_hi_big + _tlv_hi(0x7777, zip_secret)))
+        with self.assertRaises(guardrails.GuardrailError) as ctx2:
+            self._run_case(setup_2, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx2.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx2.exception))
+
+        # 3a. >1 MiB ZIP64 ext starting at offset 0 with >1 MiB gzip(deflated secret) -> SECRET_DETECTED
+        import random as _rnd
+        rand_pad = _rnd.Random(28).randbytes(1100 * 1024)
+        gz_big_secret = gzip.compress(rand_pad, compresslevel=1) + gzip.compress(secret_bytes, compresslevel=6)
+        self.assertGreater(len(gz_big_secret), 1024 * 1024)
+        self.assertNotIn(FAKE_GH.encode("utf-8"), gz_big_secret)
+        def setup_3a(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext0_gz.docx").write_bytes(_build_z64_docx(gz_big_secret))
+        with self.assertRaises(guardrails.GuardrailError) as ctx3a:
+            self._run_case(setup_3a, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx3a.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx3a.exception))
+
+        # 3b. >1 MiB ZIP64 ext starting at offset 0 with >1 MiB ZIP(stored pad + deflated secret) -> SECRET_DETECTED
+        zip_big_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_big_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("pad.bin", rand_pad, compress_type=zipfile.ZIP_STORED)
+            zf.writestr("leak.txt", secret_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        zip_big_secret = zip_big_buf.getvalue()
+        self.assertGreater(len(zip_big_secret), 1024 * 1024)
+        self.assertNotIn(FAKE_GH.encode("utf-8"), zip_big_secret)
+        def setup_3b(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext0_zip.docx").write_bytes(_build_z64_docx(zip_big_secret))
+        with self.assertRaises(guardrails.GuardrailError) as ctx3b:
+            self._run_case(setup_3b, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx3b.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx3b.exception))
+
+        # 4. >1 MiB non-TLV arbitrary padding followed by gzip(secret) -> SECRET_DETECTED
+        def setup_4(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_raw_gz.docx").write_bytes(_build_z64_docx(b"R" * (1050 * 1024) + gz_secret))
+        with self.assertRaises(guardrails.GuardrailError) as ctx4:
+            self._run_case(setup_4, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx4.exception.error_code, "SECRET_DETECTED")
+        self.assertNotIn(FAKE_GH, str(ctx4.exception))
+
+        # 5. Benign >1 MiB ZIP64 ext with <HI gzip(clean) and <HI ZIP(clean) passes cleanly
+        benign_ext = (
+            pad_hi_big
+            + _tlv_hi(0x8888, gzip.compress(b"clean notes"))
+            + _tlv_hi(0x7777, _zip_blob("note.txt", b"harmless text"))
+        )
+        def setup_5(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_ok.docx").write_bytes(_build_z64_docx(benign_ext))
+        self.assertEqual(
+            self._run_case(setup_5, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024).staged_count,
+            1,
+        )
+
+        # 6. >1 MiB ZIP64 ext nesting depth > MAX_CONTAINER_DEPTH (3): docx(1) -> a.gz(2) -> b.gz(3) -> c.gz(blocked)
+        deep_gz = gzip.compress(gzip.compress(gzip.compress(b"deep clean")))
+        def setup_6(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_deep.docx").write_bytes(_build_z64_docx(pad_hi_big + _tlv_hi(0x8888, deep_gz)))
+        with self.assertRaises(guardrails.GuardrailError) as ctx6:
+            self._run_case(setup_6, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        self.assertEqual(ctx6.exception.error_code, "DISGUISED_ARCHIVE")
+
+        # 7. >1 MiB ZIP64 ext embedded gzip expanding past shared ScanBudget (max_unzip_total) -> SIZE_CEILING_EXCEEDED
+        gz_expand = gzip.compress(b"0" * (2 * 1024 * 1024))
+        self.assertLess(len(gz_expand), 20 * 1024)
+        def setup_7(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "ext_budget.docx").write_bytes(_build_z64_docx(pad_hi_big + _tlv_hi(0x8888, gz_expand)))
+        with self.assertRaises(guardrails.GuardrailError) as ctx7:
+            self._run_case(setup_7, max_single_bytes=4 * 1024 * 1024, max_unzip_total=1500 * 1024)
+        self.assertEqual(ctx7.exception.error_code, "SIZE_CEILING_EXCEEDED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ DEFAULT_MAX_SINGLE_BYTES = 95 * 1024 * 1024  # 95 MiB
 DEFAULT_MAX_UNZIP_TOTAL = 500 * 1024 * 1024  # 500 MiB
 DEFAULT_SCAN_TIMEOUT_SEC = 120.0
 MAX_CONTAINER_DEPTH = 3
+MAX_EMBEDDED_GZ_PROBES = 64
 STREAM_CHUNK = 64 * 1024  # 64 KiB streaming read/write/hash chunk
 CHUNK_BYTES = 1024 * 1024  # 1 MiB chunked secret scan window (divisible by 4 for UTF-32)
 CHUNK_OVERLAP = 8192  # covers long OIDC/GCP JWTs across 1 MiB boundaries

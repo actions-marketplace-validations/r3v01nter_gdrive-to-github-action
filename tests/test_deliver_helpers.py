@@ -172,6 +172,9 @@ class FilterRulesTestSuite(unittest.TestCase):
             ("a,b}", 5),
             ("{a,{b,{c,{d}}}}", 5),
             ("[abc", 5),
+            ("[]", 5),
+            ("foo[].md", 5),
+            ("bad\\", 5),
             ("# comment", 4),
             ("; comment", 4),
             ("+ keep.md", 4),
@@ -219,6 +222,39 @@ class FilterRulesTestSuite(unittest.TestCase):
             bracket_path = pathlib.Path(td) / "bracket.txt"
             self.assertTrue(filter_rules.compile_filter_file("[a-z].md", "", str(bracket_path)))
             self.assertEqual(bracket_path.read_text(encoding="utf-8"), "+ [a-z].md\n- **\n")
+
+    def test_validate_cli_shares_load_patterns_with_json_arrays(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"INCLUDE_PATTERNS": '["*.md","docs/**"]'}, clear=False):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = filter_rules.main(["validate", "include_patterns", "INCLUDE_PATTERNS"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.getvalue().strip()), ["*.md", "docs/**"])
+
+        for bad_val, expected_rc in (
+            ('["[]"]', 5),
+            ('["trail\\\\"]', 5),
+            ("[123]", 2),
+            ("foo\\", 5),
+            ("[]", 5),
+        ):
+            with self.subTest(bad_val=bad_val):
+                with mock.patch.dict(os.environ, {"INCLUDE_PATTERNS": bad_val}, clear=False):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        rc = filter_rules.main(["validate", "include_patterns", "INCLUDE_PATTERNS"])
+                    if bad_val == "[]":
+                        # Standalone "[]" parses as an empty JSON array (0 rules) in load_patterns().
+                        self.assertEqual(rc, 0)
+                    else:
+                        self.assertEqual(rc, expected_rc)
+
+        # Escaped closing bracket inside character class remains valid.
+        self.assertEqual(filter_rules.parse_raw_patterns(r"[\]].md", "include_patterns"), [r"[\]].md"])
 
 
 if __name__ == "__main__":

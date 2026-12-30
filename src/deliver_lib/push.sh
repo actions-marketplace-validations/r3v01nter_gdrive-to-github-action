@@ -57,7 +57,7 @@ push_pr_commit() {
   local base_branch="$1"
   local delivered_branch="$2"
   local push_start="$3"
-  local new_tree lsr_err_file lsr_out lsr_err_msg remote_pr_sha remote_pr_tree push_err_file push_err_msg
+  local new_tree lsr_err_file lsr_out lsr_err_msg remote_pr_sha remote_pr_tree remote_head_author remote_head_body push_err_file push_err_msg
 
   new_tree="$(git rev-parse 'HEAD^{tree}')"
   lsr_err_file="$(mktemp)"
@@ -79,6 +79,11 @@ push_pr_commit() {
       emit_output "pr_ready" "true"
       emit_output "pr_tree_unchanged" "true"
     else
+      remote_head_author="$(git show -s --format='%an' "refs/remotes/origin/${delivered_branch}")"
+      remote_head_body="$(git show -s --format='%B' "refs/remotes/origin/${delivered_branch}")"
+      if [ "${remote_head_author}" != "github-actions[bot]" ] || ! printf '%s\n' "${remote_head_body}" | grep -qx 'GDrive-Sync: true'; then
+        fail_with "BRANCH_SAFETY_ERROR" "Refusing to force-update PR branch '${delivered_branch}': remote HEAD commit is not owned by this sync Action (requires author 'github-actions[bot]' and trailer 'GDrive-Sync: true'). Choose a different pr_branch or reconcile manually."
+      fi
       push_err_file="$(mktemp)"
       if ! git_with_auth push -q --force-with-lease="refs/heads/${delivered_branch}:${remote_pr_sha}" origin "HEAD:refs/heads/${delivered_branch}" 2>"${push_err_file}"; then
         push_err_msg="$(safe_log_val < "${push_err_file}")"

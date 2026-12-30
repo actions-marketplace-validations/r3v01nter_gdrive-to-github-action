@@ -33,6 +33,7 @@ from .constants import (
     OFFICE_ZIP_EXTS,
     SENSITIVE_PATH_REGEXES,
     SENSITIVE_REGEXES,
+    STREAM_CHUNK,
     GuardrailError,
     GuardrailResult,
 )
@@ -72,6 +73,96 @@ def _write_error_code(output_path: Optional[Path], code: str) -> None:
         return
     with open(output_path, "a", encoding="utf-8") as fh:
         fh.write(f"error_code={code}\n")
+
+
+_FORBIDDEN_STAGE_EXACT = frozenset(
+    Path(p)
+    for p in (
+        "/etc", "/usr", "/bin", "/sbin", "/var",
+        "/lib", "/lib64", "/proc", "/sys", "/dev",
+        "/boot", "/root", "/opt",
+    )
+)
+_FORBIDDEN_STAGE_PREFIXES = frozenset(
+    Path(p)
+    for p in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/boot")
+)
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _validate_stage_dir_safe(
+    stage_dir: Path,
+    raw_dir: Path,
+    target_dir: Optional[Path] = None,
+) -> None:
+    if stage_dir.is_symlink():
+        raise GuardrailError(
+            "Blocked unsafe stage_dir: staging path must not be a symlink.",
+            error_code="INVALID_INPUT",
+        )
+    stage_res = stage_dir.resolve()
+    if stage_res == stage_res.parent:
+        raise GuardrailError(
+            "Blocked unsafe stage_dir: staging path must not be a filesystem root.",
+            error_code="INVALID_INPUT",
+        )
+    try:
+        home_res: Optional[Path] = Path.home().resolve()
+    except RuntimeError:
+        home_res = None
+    if home_res is not None and stage_res == home_res:
+        raise GuardrailError(
+            "Blocked unsafe stage_dir: staging path must not be the home directory.",
+            error_code="INVALID_INPUT",
+        )
+    if stage_res == Path(tempfile.gettempdir()).resolve():
+        raise GuardrailError(
+            "Blocked unsafe stage_dir: staging path must not be the system temp root.",
+            error_code="INVALID_INPUT",
+        )
+    for sys_dir in _FORBIDDEN_STAGE_EXACT:
+        if stage_res == sys_dir.resolve():
+            raise GuardrailError(
+                "Blocked unsafe stage_dir: staging path must not be a system directory.",
+                error_code="INVALID_INPUT",
+            )
+    for crit_dir in _FORBIDDEN_STAGE_PREFIXES:
+        if stage_res.is_relative_to(crit_dir.resolve()):
+            raise GuardrailError(
+                "Blocked unsafe stage_dir: staging path must not reside inside a system directory.",
+                error_code="INVALID_INPUT",
+            )
+    protected: List[tuple[str, Path]] = [
+        ("raw_dir", raw_dir.resolve()),
+        ("current working directory", Path.cwd().resolve()),
+    ]
+    if target_dir is not None:
+        protected.append(("target_root", target_dir.resolve()))
+    for label, p_res in protected:
+        if _paths_overlap(stage_res, p_res):
+            raise GuardrailError(
+                f"Blocked unsafe stage_dir: staging path overlaps {label}.",
+                error_code="INVALID_INPUT",
+            )
+
+
+def _copy_file_with_deadline(src: Path, dst: Path, deadline: Optional[float]) -> None:
+    try:
+        with open(src, "rb") as sfh, open(dst, "wb") as dfh:
+            while True:
+                check_deadline(deadline)
+                buf = sfh.read(STREAM_CHUNK)
+                if not buf:
+                    break
+                check_deadline(deadline)
+                dfh.write(buf)
+        shutil.copystat(src, dst)
+    except Exception:
+        dst.unlink(missing_ok=True)
+        raise
 
 
 def _pick_error_code(codes: Set[str]) -> str:
@@ -120,6 +211,7 @@ def run_guardrails(
 
     raw_files: List[Path] = []
     for p in sorted(raw_dir.rglob("*")):
+        check_deadline(deadline)
         rel_disp = format_display_path(p.relative_to(raw_dir).as_posix(), show_names)
         if p.is_symlink():
             raise GuardrailError(
@@ -142,268 +234,323 @@ def run_guardrails(
             error_code="SIZE_CEILING_EXCEEDED",
         )
 
+    _validate_stage_dir_safe(stage_dir, raw_dir, target_root)
     if stage_dir.exists():
+        _validate_stage_dir_safe(stage_dir, raw_dir, target_root)
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     stage_resolved = stage_dir.resolve()
 
-    loose_files: List[Path] = []
-    zip_files: List[Path] = []
-    allowed_agent_cfg_count = 0
-    allowed_build_cfg_count = 0
-    for src in raw_files:
-        rel = src.relative_to(raw_dir)
-        rel_disp = format_display_path(rel.as_posix(), show_names)
-        if has_permanent_protected_part(rel.parts):
-            raise GuardrailError(
-                f"[PROTECTED_PATH_BLOCKED] Blocked protected path in source folder: {rel_disp}",
-                error_code="PROTECTED_PATH_BLOCKED",
-            )
-        if is_agent_config_path(rel.parts):
-            if not allow_agent_config_files:
+    try:
+        loose_files: List[Path] = []
+        zip_files: List[Path] = []
+        allowed_agent_cfg_count = 0
+        allowed_build_cfg_count = 0
+        for src in raw_files:
+            check_deadline(deadline)
+            rel = src.relative_to(raw_dir)
+            rel_disp = format_display_path(rel.as_posix(), show_names)
+            if has_permanent_protected_part(rel.parts):
                 raise GuardrailError(
-                    f"[AGENT_CONFIG_BLOCKED] Blocked AI agent instruction/MCP config in source folder: {rel_disp}",
-                    error_code="AGENT_CONFIG_BLOCKED",
+                    f"[PROTECTED_PATH_BLOCKED] Blocked protected path in source folder: {rel_disp}",
+                    error_code="PROTECTED_PATH_BLOCKED",
                 )
-            allowed_agent_cfg_count += 1
-        if is_build_config_path(rel.parts):
-            if not allow_build_config_files:
+            if is_agent_config_path(rel.parts):
+                if not allow_agent_config_files:
+                    raise GuardrailError(
+                        f"[AGENT_CONFIG_BLOCKED] Blocked AI agent instruction/MCP config in source folder: {rel_disp}",
+                        error_code="AGENT_CONFIG_BLOCKED",
+                    )
+                allowed_agent_cfg_count += 1
+            if is_build_config_path(rel.parts):
+                if not allow_build_config_files:
+                    raise GuardrailError(
+                        f"[BUILD_CONFIG_BLOCKED] Blocked build execution config in source folder: {rel_disp}",
+                        error_code="BUILD_CONFIG_BLOCKED",
+                    )
+                allowed_build_cfg_count += 1
+            win_reason = find_windows_unsafe_reason(rel.parts)
+            if win_reason:
                 raise GuardrailError(
-                    f"[BUILD_CONFIG_BLOCKED] Blocked build execution config in source folder: {rel_disp}",
-                    error_code="BUILD_CONFIG_BLOCKED",
+                    f"[WINDOWS_UNSAFE_FILENAME] Blocked unsafe source path ({win_reason}): {rel_disp}",
+                    error_code="WINDOWS_UNSAFE_FILENAME",
                 )
-            allowed_build_cfg_count += 1
-        win_reason = find_windows_unsafe_reason(rel.parts)
-        if win_reason:
-            raise GuardrailError(
-                f"[WINDOWS_UNSAFE_FILENAME] Blocked unsafe source path ({win_reason}): {rel_disp}",
-                error_code="WINDOWS_UNSAFE_FILENAME",
+            if unzip_archives and src.suffix.lower() == ".zip":
+                zip_files.append(src)
+            else:
+                loose_files.append(src)
+
+        staged_exact: dict[str, str] = {}
+        staged_lower: dict[str, tuple[str, str]] = {}
+        staged_dirs_lower: dict[str, str] = {}
+
+        for src in loose_files:
+            check_deadline(deadline)
+            if len(staged_exact) >= max_staged_files:
+                raise GuardrailError(
+                    f"Staged file count exceeded MAX_STAGED_FILES ({max_staged_files}).",
+                    error_code="ZIP_FILE_COUNT_EXCEEDED",
+                )
+            rel = src.relative_to(raw_dir)
+            rel_posix = rel.as_posix()
+            rel_disp = format_display_path(rel_posix, show_names)
+            dst = (stage_resolved / rel).resolve()
+            if stage_resolved not in dst.parents:
+                raise GuardrailError(
+                    f"Blocked source path escape: {rel_disp}",
+                    error_code="PATH_COLLISION",
+                )
+            ensure_parent_dirs(dst, stage_resolved, rel_posix, show_names)
+            register_staged_path(
+                rel_posix,
+                f"file:{rel_posix}",
+                staged_exact,
+                staged_lower,
+                staged_dirs_lower,
+                dst,
+                show_names,
             )
-        if unzip_archives and src.suffix.lower() == ".zip":
-            zip_files.append(src)
-        else:
-            loose_files.append(src)
+            _copy_file_with_deadline(src, dst, deadline)
 
-    staged_exact: dict[str, str] = {}
-    staged_lower: dict[str, tuple[str, str]] = {}
-    staged_dirs_lower: dict[str, str] = {}
+        unzipped_count = 0
+        raw_zip_bytes = 0
+        extracted_total = 0
+        skipped_nested_count = 0
+        for src in zip_files:
+            check_deadline(deadline)
+            rel = src.relative_to(raw_dir)
+            unzipped_count += 1
+            raw_zip_bytes += src.stat().st_size
+            if debug_listing:
+                print(f"[UNZIP] Extracting {safe_log_str(rel.as_posix())} (skipping original .zip)")
+            extracted_total, skipped, zip_agent_cfg, zip_build_cfg = safe_extract_zip(
+                src,
+                stage_resolved / rel.parent,
+                stage_resolved,
+                staged_exact,
+                staged_lower,
+                staged_dirs_lower,
+                max_staged_files=max_staged_files,
+                max_zip_entries=max_zip_entries,
+                max_single_bytes=max_single_bytes,
+                max_unzip_total=max_unzip_total,
+                skip_nested_zips=skip_nested_zips,
+                allow_agent_config_files=allow_agent_config_files,
+                allow_build_config_files=allow_build_config_files,
+                show_names=show_names,
+                extracted_total=extracted_total,
+                deadline=deadline,
+            )
+            skipped_nested_count += skipped
+            allowed_agent_cfg_count += zip_agent_cfg
+            allowed_build_cfg_count += zip_build_cfg
 
-    for src in loose_files:
-        if len(staged_exact) >= max_staged_files:
+        if allow_agent_config_files and allowed_agent_cfg_count > 0:
+            print(
+                f"::warning::allow_agent_config_files=true — {allowed_agent_cfg_count} AI agent instruction/MCP config file(s) staged. Review diffs carefully."
+            )
+        if allow_build_config_files and allowed_build_cfg_count > 0:
+            print(
+                f"::warning::allow_build_config_files=true — {allowed_build_cfg_count} build execution config file(s) staged. Review diffs carefully."
+            )
+
+        if unzipped_count >= 5 or raw_zip_bytes > 50 * 1024 * 1024:
+            print(
+                f"::warning::Source contains {unzipped_count} .zip archive(s) ({raw_zip_bytes} B). Archive old ZIPs or pass max_age to keep Actions fast."
+            )
+
+        violations: List[str] = []
+        violation_codes: Set[str] = set()
+        staged_files: List[Path] = []
+        for p in sorted(stage_resolved.rglob("*")):
+            check_deadline(deadline)
+            if p.is_file():
+                staged_files.append(p)
+        if len(staged_files) > max_staged_files:
             raise GuardrailError(
-                f"Staged file count exceeded MAX_STAGED_FILES ({max_staged_files}).",
+                f"Staged file count ({len(staged_files)}) exceeds MAX_STAGED_FILES ({max_staged_files}).",
                 error_code="ZIP_FILE_COUNT_EXCEEDED",
             )
-        rel = src.relative_to(raw_dir)
-        rel_posix = rel.as_posix()
-        rel_disp = format_display_path(rel_posix, show_names)
-        dst = (stage_resolved / rel).resolve()
-        if stage_resolved not in dst.parents:
-            raise GuardrailError(
-                f"Blocked source path escape: {rel_disp}",
-                error_code="PATH_COLLISION",
-            )
-        ensure_parent_dirs(dst, stage_resolved, rel_posix, show_names)
-        register_staged_path(
-            rel_posix,
-            f"file:{rel_posix}",
-            staged_exact,
-            staged_lower,
-            staged_dirs_lower,
-            dst,
-            show_names,
-        )
-        shutil.copy2(src, dst)
+        if not unzip_archives:
+            unscanned_zips = sum(1 for p in staged_files if p.suffix.lower() == ".zip")
+            if unscanned_zips > 0:
+                print(
+                    f"::warning::unzip_archives=false — {unscanned_zips} .zip archive(s) were staged without scanning their internal contents."
+                )
 
-    unzipped_count = 0
-    raw_zip_bytes = 0
-    extracted_total = 0
-    skipped_nested_count = 0
-    for src in zip_files:
-        rel = src.relative_to(raw_dir)
-        unzipped_count += 1
-        raw_zip_bytes += src.stat().st_size
-        if debug_listing:
-            print(f"[UNZIP] Extracting {safe_log_str(rel.as_posix())} (skipping original .zip)")
-        extracted_total, skipped, zip_agent_cfg, zip_build_cfg = safe_extract_zip(
-            src,
-            stage_resolved / rel.parent,
-            stage_resolved,
-            staged_exact,
-            staged_lower,
-            staged_dirs_lower,
-            max_staged_files=max_staged_files,
-            max_zip_entries=max_zip_entries,
-            max_single_bytes=max_single_bytes,
-            max_unzip_total=max_unzip_total,
-            skip_nested_zips=skip_nested_zips,
-            allow_agent_config_files=allow_agent_config_files,
-            allow_build_config_files=allow_build_config_files,
-            show_names=show_names,
-            extracted_total=extracted_total,
-        )
-        skipped_nested_count += skipped
-        allowed_agent_cfg_count += zip_agent_cfg
-        allowed_build_cfg_count += zip_build_cfg
+        total_bytes = 0
+        seen_lower: dict[str, str] = {}
+        seen_dirs_lower: dict[str, str] = {}
 
-    if allow_agent_config_files and allowed_agent_cfg_count > 0:
-        print(
-            f"::warning::allow_agent_config_files=true — {allowed_agent_cfg_count} AI agent instruction/MCP config file(s) staged. Review diffs carefully."
-        )
-    if allow_build_config_files and allowed_build_cfg_count > 0:
-        print(
-            f"::warning::allow_build_config_files=true — {allowed_build_cfg_count} build execution config file(s) staged. Review diffs carefully."
-        )
+        existing_lower: dict[str, str] = {}
+        existing_dirs_lower: dict[str, str] = {}
+        if target_root.exists():
+            target_root_resolved = target_root.resolve()
+            for dirpath, dirnames, filenames in os.walk(target_root_resolved):
+                check_deadline(deadline)
+                dir_p = Path(dirpath)
+                dirnames[:] = [
+                    d for d in dirnames if d != ".git" and not (dir_p / d).is_symlink()
+                ]
+                for dname in dirnames:
+                    dp = dir_p / dname
+                    drel = dp.relative_to(target_root_resolved).as_posix()
+                    existing_dirs_lower[collision_key(drel)] = drel
+                for fname in filenames:
+                    ep = dir_p / fname
+                    if ep.is_file():
+                        erel = ep.relative_to(target_root_resolved).as_posix()
+                        existing_lower[collision_key(erel)] = erel
 
-    if unzipped_count >= 5 or raw_zip_bytes > 50 * 1024 * 1024:
-        print(
-            f"::warning::Source contains {unzipped_count} .zip archive(s) ({raw_zip_bytes} B). Archive old ZIPs or pass max_age to keep Actions fast."
-        )
+        for fp in staged_files:
+            check_deadline(deadline)
+            rel_path = fp.relative_to(stage_resolved)
+            rel_str = rel_path.as_posix()
+            rel_key = collision_key(rel_str)
+            rel_disp = format_display_path(rel_str, show_names)
+            ext = fp.suffix.lower()
 
-    violations: List[str] = []
-    violation_codes: Set[str] = set()
-    staged_files = [p for p in sorted(stage_resolved.rglob("*")) if p.is_file()]
-    if len(staged_files) > max_staged_files:
-        raise GuardrailError(
-            f"Staged file count ({len(staged_files)}) exceeds MAX_STAGED_FILES ({max_staged_files}).",
-            error_code="ZIP_FILE_COUNT_EXCEEDED",
-        )
-    if not unzip_archives:
-        unscanned_zips = sum(1 for p in staged_files if p.suffix.lower() == ".zip")
-        if unscanned_zips > 0:
-            print(
-                f"::warning::unzip_archives=false — {unscanned_zips} .zip archive(s) were staged without scanning their internal contents."
-            )
+            if has_permanent_protected_part(rel_path.parts):
+                violations.append(f"[PROTECTED_PATH_BLOCKED] {rel_disp}")
+                violation_codes.add("PROTECTED_PATH_BLOCKED")
 
-    total_bytes = 0
-    seen_lower: dict[str, str] = {}
-    seen_dirs_lower: dict[str, str] = {}
+            if not allow_agent_config_files and is_agent_config_path(rel_path.parts):
+                violations.append(f"[AGENT_CONFIG_BLOCKED] {rel_disp}")
+                violation_codes.add("AGENT_CONFIG_BLOCKED")
 
-    existing_lower: dict[str, str] = {}
-    existing_dirs_lower: dict[str, str] = {}
-    if target_root.exists():
-        target_root_resolved = target_root.resolve()
-        for dirpath, dirnames, filenames in os.walk(target_root_resolved):
-            dir_p = Path(dirpath)
-            dirnames[:] = [
-                d for d in dirnames if d != ".git" and not (dir_p / d).is_symlink()
-            ]
-            for dname in dirnames:
-                dp = dir_p / dname
-                drel = dp.relative_to(target_root_resolved).as_posix()
-                existing_dirs_lower[collision_key(drel)] = drel
-            for fname in filenames:
-                ep = dir_p / fname
-                if ep.is_file():
-                    erel = ep.relative_to(target_root_resolved).as_posix()
-                    existing_lower[collision_key(erel)] = erel
+            if not allow_build_config_files and is_build_config_path(rel_path.parts):
+                violations.append(f"[BUILD_CONFIG_BLOCKED] {rel_disp}")
+                violation_codes.add("BUILD_CONFIG_BLOCKED")
 
-    for fp in staged_files:
-        check_deadline(deadline)
-        rel_path = fp.relative_to(stage_resolved)
-        rel_str = rel_path.as_posix()
-        rel_key = collision_key(rel_str)
-        rel_disp = format_display_path(rel_str, show_names)
-        ext = fp.suffix.lower()
+            win_reason = find_windows_unsafe_reason(rel_path.parts)
+            if win_reason:
+                violations.append(f"[WINDOWS_UNSAFE_FILENAME:{win_reason}] {rel_disp}")
+                violation_codes.add("WINDOWS_UNSAFE_FILENAME")
 
-        if has_permanent_protected_part(rel_path.parts):
-            violations.append(f"[PROTECTED_PATH_BLOCKED] {rel_disp}")
-            violation_codes.add("PROTECTED_PATH_BLOCKED")
+            for d_prefix in dir_prefixes(rel_str):
+                d_key = collision_key(d_prefix)
+                if d_key in seen_dirs_lower and seen_dirs_lower[d_key] != d_prefix:
+                    prev_d = format_display_path(seen_dirs_lower[d_key], show_names)
+                    cur_d = format_display_path(d_prefix, show_names)
+                    violations.append(f"[DIR_CASE_COLLISION] {cur_d} conflicts with {prev_d}")
+                    violation_codes.add("CASE_COLLISION")
+                seen_dirs_lower[d_key] = d_prefix
+                if d_key in existing_dirs_lower and existing_dirs_lower[d_key] != d_prefix:
+                    ex_d = format_display_path(existing_dirs_lower[d_key], show_names)
+                    cur_d = format_display_path(d_prefix, show_names)
+                    violations.append(
+                        f"[DIR_CASE_COLLISION_WITH_REPO] {cur_d} conflicts with existing {ex_d}"
+                    )
+                    violation_codes.add("CASE_COLLISION")
+                if d_key in existing_lower:
+                    ex_f = format_display_path(existing_lower[d_key], show_names)
+                    cur_d = format_display_path(d_prefix, show_names)
+                    violations.append(
+                        f"[CASE_COLLISION_WITH_REPO] directory {cur_d} conflicts with existing file {ex_f}"
+                    )
+                    violation_codes.add("CASE_COLLISION")
 
-        if not allow_agent_config_files and is_agent_config_path(rel_path.parts):
-            violations.append(f"[AGENT_CONFIG_BLOCKED] {rel_disp}")
-            violation_codes.add("AGENT_CONFIG_BLOCKED")
-
-        if not allow_build_config_files and is_build_config_path(rel_path.parts):
-            violations.append(f"[BUILD_CONFIG_BLOCKED] {rel_disp}")
-            violation_codes.add("BUILD_CONFIG_BLOCKED")
-
-        win_reason = find_windows_unsafe_reason(rel_path.parts)
-        if win_reason:
-            violations.append(f"[WINDOWS_UNSAFE_FILENAME:{win_reason}] {rel_disp}")
-            violation_codes.add("WINDOWS_UNSAFE_FILENAME")
-
-        for d_prefix in dir_prefixes(rel_str):
-            d_key = collision_key(d_prefix)
-            if d_key in seen_dirs_lower and seen_dirs_lower[d_key] != d_prefix:
-                prev_d = format_display_path(seen_dirs_lower[d_key], show_names)
-                cur_d = format_display_path(d_prefix, show_names)
-                violations.append(f"[DIR_CASE_COLLISION] {cur_d} conflicts with {prev_d}")
+            if rel_key in seen_lower and seen_lower[rel_key] != rel_str:
+                prev_disp = format_display_path(seen_lower[rel_key], show_names)
+                violations.append(f"[CASE_COLLISION] {rel_disp} conflicts with {prev_disp}")
                 violation_codes.add("CASE_COLLISION")
-            seen_dirs_lower[d_key] = d_prefix
-            if d_key in existing_dirs_lower and existing_dirs_lower[d_key] != d_prefix:
-                ex_d = format_display_path(existing_dirs_lower[d_key], show_names)
-                cur_d = format_display_path(d_prefix, show_names)
+            seen_lower[rel_key] = rel_str
+
+            if rel_key in existing_lower and existing_lower[rel_key] != rel_str:
+                ex_disp = format_display_path(existing_lower[rel_key], show_names)
                 violations.append(
-                    f"[DIR_CASE_COLLISION_WITH_REPO] {cur_d} conflicts with existing {ex_d}"
+                    f"[CASE_COLLISION_WITH_REPO] {rel_disp} conflicts with existing {ex_disp}"
                 )
                 violation_codes.add("CASE_COLLISION")
-            if d_key in existing_lower:
-                ex_f = format_display_path(existing_lower[d_key], show_names)
-                cur_d = format_display_path(d_prefix, show_names)
+            if rel_key in existing_dirs_lower:
+                ex_d = format_display_path(existing_dirs_lower[rel_key], show_names)
                 violations.append(
-                    f"[CASE_COLLISION_WITH_REPO] directory {cur_d} conflicts with existing file {ex_f}"
+                    f"[CASE_COLLISION_WITH_REPO] file {rel_disp} conflicts with existing directory {ex_d}"
                 )
                 violation_codes.add("CASE_COLLISION")
 
-        if rel_key in seen_lower and seen_lower[rel_key] != rel_str:
-            prev_disp = format_display_path(seen_lower[rel_key], show_names)
-            violations.append(f"[CASE_COLLISION] {rel_disp} conflicts with {prev_disp}")
-            violation_codes.add("CASE_COLLISION")
-        seen_lower[rel_key] = rel_str
-
-        if rel_key in existing_lower and existing_lower[rel_key] != rel_str:
-            ex_disp = format_display_path(existing_lower[rel_key], show_names)
-            violations.append(
-                f"[CASE_COLLISION_WITH_REPO] {rel_disp} conflicts with existing {ex_disp}"
-            )
-            violation_codes.add("CASE_COLLISION")
-        if rel_key in existing_dirs_lower:
-            ex_d = format_display_path(existing_dirs_lower[rel_key], show_names)
-            violations.append(
-                f"[CASE_COLLISION_WITH_REPO] file {rel_disp} conflicts with existing directory {ex_d}"
-            )
-            violation_codes.add("CASE_COLLISION")
-
-        matched_sens = False
-        for srx in SENSITIVE_REGEXES:
-            if srx.search(fp.name):
-                violations.append(f"[SENSITIVE_NAME:{srx.pattern}] {rel_disp}")
-                violation_codes.add("SECRET_DETECTED")
-                matched_sens = True
-                break
-        if not matched_sens:
-            for prx in SENSITIVE_PATH_REGEXES:
-                if prx.search(rel_str):
-                    violations.append(f"[SENSITIVE_PATH:{prx.pattern}] {rel_disp}")
+            matched_sens = False
+            for srx in SENSITIVE_REGEXES:
+                if srx.search(fp.name):
+                    violations.append(f"[SENSITIVE_NAME:{srx.pattern}] {rel_disp}")
                     violation_codes.add("SECRET_DETECTED")
+                    matched_sens = True
                     break
+            if not matched_sens:
+                for prx in SENSITIVE_PATH_REGEXES:
+                    if prx.search(rel_str):
+                        violations.append(f"[SENSITIVE_PATH:{prx.pattern}] {rel_disp}")
+                        violation_codes.add("SECRET_DETECTED")
+                        break
 
-        size = fp.stat().st_size
-        total_bytes += size
-        if size > max_single_bytes:
-            violations.append(f"[SIZE>95MB:{size}B] {rel_disp}")
-            violation_codes.add("SIZE_CEILING_EXCEEDED")
-            continue
+            size = fp.stat().st_size
+            total_bytes += size
+            if size > max_single_bytes:
+                violations.append(f"[SIZE>95MB:{size}B] {rel_disp}")
+                violation_codes.add("SIZE_CEILING_EXCEEDED")
+                continue
 
-        # Stream-search entire file for 7z/RAR signatures at any offset.
-        if has_embedded_unsupported_archive(fp, deadline=deadline):
-            raise GuardrailError(
-                f"[UNSUPPORTED_ARCHIVE] Blocked unsupported archive format: {rel_disp}",
-                error_code="UNSUPPORTED_ARCHIVE",
-            )
+            # Stream-search entire file for 7z/RAR signatures at any offset.
+            if has_embedded_unsupported_archive(fp, deadline=deadline):
+                raise GuardrailError(
+                    f"[UNSUPPORTED_ARCHIVE] Blocked unsupported archive format: {rel_disp}",
+                    error_code="UNSUPPORTED_ARCHIVE",
+                )
 
-        # Unconditional ZIP structure sniffing (catches prepended/trailing-padded SFX ZIPs on any extension).
-        if ext != ".zip" and is_zip_like_file(fp, deadline=deadline):
-            if ext in OFFICE_ZIP_EXTS:
+            # Unconditional ZIP structure sniffing (catches prepended/trailing-padded SFX ZIPs on any extension).
+            if ext != ".zip" and is_zip_like_file(fp, deadline=deadline):
+                if ext in OFFICE_ZIP_EXTS:
+                    container_budget = ScanBudget(
+                        max_bytes=max_unzip_total,
+                        max_entries=max_zip_entries,
+                        deadline=deadline,
+                    )
+                    for rule_name in scan_office_zip_readonly(
+                        fp,
+                        rel_disp,
+                        max_zip_entries=max_zip_entries,
+                        max_single_bytes=max_single_bytes,
+                        max_unzip_total=max_unzip_total,
+                        deadline=deadline,
+                        depth=1,
+                        budget=container_budget,
+                    ):
+                        violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
+                        violation_codes.add("SECRET_DETECTED")
+                    continue
+                raise GuardrailError(
+                    f"[DISGUISED_ARCHIVE] Blocked ZIP container with non-.zip extension: {rel_disp}",
+                    error_code="DISGUISED_ARCHIVE",
+                )
+
+            # Direct content scan runs before tar/gzip decoding so fake-magic plaintext reports SUSPECTED_SECRET.
+            file_sha256: Optional[str] = None
+            for rule_name in scan_file_for_secrets(fp, deadline=deadline):
+                if rule_name == "GITHUB_TOKEN" and exempt_set:
+                    if file_sha256 is None:
+                        file_sha256 = sha256_file(fp)
+                    if file_sha256 in exempt_set:
+                        print(
+                            f"::warning::Allowlist exemption applied (exempt_github_token_sha256 exact SHA256 match): {rel_disp}"
+                        )
+                        continue
+                violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
+                violation_codes.add("SECRET_DETECTED")
+
+            with open(fp, "rb") as hfh:
+                magic_head = hfh.read(512)
+            has_tar = is_tar_suffix(fp.name) or has_tar_magic(magic_head)
+            has_real_gz = magic_head.startswith(GZIP_MAGIC) and (is_gzip_archive(magic_head) or ext == ".gz")
+            if has_tar or has_real_gz:
                 container_budget = ScanBudget(
                     max_bytes=max_unzip_total,
                     max_entries=max_zip_entries,
                     deadline=deadline,
                 )
-                for rule_name in scan_office_zip_readonly(
+                for rule_name in scan_tar_or_gzip_readonly(
                     fp,
                     rel_disp,
+                    is_tar=has_tar,
                     max_zip_entries=max_zip_entries,
                     max_single_bytes=max_single_bytes,
                     max_unzip_total=max_unzip_total,
@@ -413,58 +560,23 @@ def run_guardrails(
                 ):
                     violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
                     violation_codes.add("SECRET_DETECTED")
-                continue
-            raise GuardrailError(
-                f"[DISGUISED_ARCHIVE] Blocked ZIP container with non-.zip extension: {rel_disp}",
-                error_code="DISGUISED_ARCHIVE",
-            )
 
-        # Direct content scan runs before tar/gzip decoding so fake-magic plaintext reports SUSPECTED_SECRET.
-        file_sha256: Optional[str] = None
-        for rule_name in scan_file_for_secrets(fp, deadline=deadline):
-            if rule_name == "GITHUB_TOKEN" and exempt_set:
-                if file_sha256 is None:
-                    file_sha256 = sha256_file(fp)
-                if file_sha256 in exempt_set:
-                    print(
-                        f"::warning::Allowlist exemption applied (exempt_github_token_sha256 exact SHA256 match): {rel_disp}"
-                    )
-                    continue
-            violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
-            violation_codes.add("SECRET_DETECTED")
-
-        with open(fp, "rb") as hfh:
-            magic_head = hfh.read(512)
-        has_tar = is_tar_suffix(fp.name) or has_tar_magic(magic_head)
-        has_real_gz = magic_head.startswith(GZIP_MAGIC) and (is_gzip_archive(magic_head) or ext == ".gz")
-        if has_tar or has_real_gz:
-            container_budget = ScanBudget(
-                max_bytes=max_unzip_total,
-                max_entries=max_zip_entries,
-                deadline=deadline,
-            )
-            for rule_name in scan_tar_or_gzip_readonly(
-                fp,
-                rel_disp,
-                is_tar=has_tar,
-                max_zip_entries=max_zip_entries,
-                max_single_bytes=max_single_bytes,
-                max_unzip_total=max_unzip_total,
-                deadline=deadline,
-                depth=1,
-                budget=container_budget,
-            ):
-                violations.append(f"[SUSPECTED_SECRET:{rule_name}] {rel_disp}")
-                violation_codes.add("SECRET_DETECTED")
-
-    if violations:
-        lines = ["Sync blocked by security/size/case guardrails:"]
-        lines.extend(f"  - {v}" for v in violations)
-        if not show_names:
-            lines.append(
-                "[INFO] Filenames are redacted on public repositories when debug_listing=false."
-            )
-        raise GuardrailError("\n".join(lines), error_code=_pick_error_code(violation_codes))
+        if violations:
+            lines = ["Sync blocked by security/size/case guardrails:"]
+            lines.extend(f"  - {v}" for v in violations)
+            if not show_names:
+                lines.append(
+                    "[INFO] Filenames are redacted on public repositories when debug_listing=false."
+                )
+            raise GuardrailError("\n".join(lines), error_code=_pick_error_code(violation_codes))
+    except Exception:
+        if stage_dir.exists():
+            try:
+                _validate_stage_dir_safe(stage_dir, raw_dir, target_root)
+                shutil.rmtree(stage_dir)
+            except GuardrailError:
+                pass
+        raise
 
     elapsed = time.monotonic() - phase_start
     result = GuardrailResult(

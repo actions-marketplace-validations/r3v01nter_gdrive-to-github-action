@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import gzip
 import io
 import lzma
@@ -24,6 +25,7 @@ from .constants import (
     GZIP_MAGIC,
     MAGIC_CHUNK_OVERLAP,
     MAX_CONTAINER_DEPTH,
+    MAX_EMBEDDED_GZ_PROBES,
     OFFICE_ZIP_EXTS,
     RAR_MAGICS,
     SENSITIVE_PATH_REGEXES,
@@ -580,9 +582,11 @@ def _probe_embedded_gzip_range(
         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
         remaining = gz_len
         offset = gz_abs
+        first_probe = True
         while remaining > 0 and not decomp.eof:
             check_deadline(budget.deadline)
-            to_read = min(STREAM_CHUNK, remaining)
+            read_size = 4096 if first_probe else STREAM_CHUNK
+            to_read = min(read_size, remaining)
             fh.seek(offset)
             chunk = fh.read(to_read)
             if not chunk:
@@ -593,6 +597,7 @@ def _probe_embedded_gzip_range(
                 piece = decomp.decompress(chunk, STREAM_CHUNK)
             except zlib.error:
                 return False
+            first_probe = False
             _emit_piece(piece)
             while decomp.unconsumed_tail and not decomp.eof:
                 check_deadline(budget.deadline)
@@ -631,12 +636,36 @@ def _probe_embedded_gzip_range(
         out_spool.close()
 
 
+def _merge_spans(spans: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    if not spans:
+        return [], []
+    ordered = sorted(spans)
+    merged: List[Tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return [lo for lo, _ in merged], [hi for _, hi in merged]
+
+
+def _pos_in_spans(pos: int, starts: List[int], ends: List[int]) -> bool:
+    if not starts:
+        return False
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
 def _collect_gz_candidates(
     buf: bytes,
     buf_base: int,
     range_start: int,
     seen: set[int],
     out: List[int],
+    *,
+    label: str = "metadata",
 ) -> None:
     s_idx = 0
     while True:
@@ -648,6 +677,11 @@ def _collect_gz_candidates(
             if gz_abs > range_start and gz_abs not in seen:
                 seen.add(gz_abs)
                 out.append(gz_abs)
+                if len(out) > MAX_EMBEDDED_GZ_PROBES:
+                    raise GuardrailError(
+                        f"Blocked container metadata ({label}): embedded gzip candidate count exceeded limit ({MAX_EMBEDDED_GZ_PROBES}).",
+                        error_code="SIZE_CEILING_EXCEEDED",
+                    )
         s_idx = pos + 1
 
 
@@ -696,7 +730,7 @@ def _scan_stream_range(
             )
         if not has_zip_sig and (b"PK\x03\x04" in buf or b"PK\x05\x06" in buf or b"PK\x06\x07" in buf):
             has_zip_sig = True
-        _collect_gz_candidates(buf, buf_base, start, seen_gz, gz_candidates)
+        _collect_gz_candidates(buf, buf_base, start, seen_gz, gz_candidates, label=rel_disp)
         scan_binary_runs(buf, hits, include_ascii=True, deadline=budget.deadline)
         scan_text_for_hits(buf.decode("utf-8", errors="ignore"), hits, deadline=budget.deadline)
         tail = buf[-BIN_CHUNK_OVERLAP:] if len(buf) > BIN_CHUNK_OVERLAP else buf
@@ -768,9 +802,10 @@ def _scan_stream_range(
             return
 
     # 4. Probe non-zero-offset gzip candidates not already covered by a scanned container span.
+    span_starts, span_ends = _merge_spans(scanned_spans)
     for gz_abs in gz_candidates:
         check_deadline(budget.deadline)
-        if any(lo <= gz_abs < hi for lo, hi in scanned_spans):
+        if _pos_in_spans(gz_abs, span_starts, span_ends):
             continue
         _probe_embedded_gzip_range(
             fh,
@@ -1173,9 +1208,12 @@ def preflight_zip_entry_count(
     zip_disp: str,
     *,
     allow_sfx: bool = True,
+    deadline: Optional[float] = None,
 ) -> int:
     with open(zip_path, "rb") as fh:
-        return _preflight_zip_fileobj(fh, max_zip_entries, zip_disp, allow_sfx=allow_sfx)
+        return _preflight_zip_fileobj(
+            fh, max_zip_entries, zip_disp, allow_sfx=allow_sfx, deadline=deadline
+        )
 
 
 def _spool_member_stream(
@@ -1380,10 +1418,11 @@ def _scan_metadata_bytes(
             ):
                 return True
         gz_candidates: List[int] = []
-        _collect_gz_candidates(raw, 0, 0, set(), gz_candidates)
+        _collect_gz_candidates(raw, 0, 0, set(), gz_candidates, label=rel_disp)
+        span_starts, span_ends = _merge_spans(scanned_spans)
         for gz_abs in gz_candidates:
             check_deadline(budget.deadline)
-            if any(lo <= gz_abs < hi for lo, hi in scanned_spans):
+            if _pos_in_spans(gz_abs, span_starts, span_ends):
                 continue
             _probe_embedded_gzip_range(
                 bio,
@@ -1702,6 +1741,7 @@ def safe_extract_zip(
     allow_build_config_files: bool = False,
     show_names: bool,
     extracted_total: int,
+    deadline: Optional[float] = None,
 ) -> Tuple[int, int, int, int]:
     """Safely extract a ZIP archive with preflight EOCD check, streaming limits, and security checks."""
     dest_resolved = dest_dir.resolve()
@@ -1710,7 +1750,9 @@ def safe_extract_zip(
     agent_cfg_count = 0
     build_cfg_count = 0
     zip_disp = format_display_path(zip_path.name, show_names)
-    expected_entries = preflight_zip_entry_count(zip_path, max_zip_entries, zip_disp, allow_sfx=True)
+    expected_entries = preflight_zip_entry_count(
+        zip_path, max_zip_entries, zip_disp, allow_sfx=True, deadline=deadline
+    )
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -1722,6 +1764,7 @@ def safe_extract_zip(
                 )
             seen_entries = 0
             for info in infos:
+                check_deadline(deadline)
                 seen_entries += 1
                 if seen_entries > max_zip_entries:
                     raise GuardrailError(
@@ -1840,6 +1883,7 @@ def safe_extract_zip(
                 try:
                     with zf.open(info, "r") as src, open(target, "wb") as dst:
                         while True:
+                            check_deadline(deadline)
                             buf = src.read(STREAM_CHUNK)
                             if not buf:
                                 break
@@ -1890,7 +1934,9 @@ def safe_extract_zip(
                     raise
 
                 # Catch disguised nested ZIP containers (including prepended-data SFX ZIPs like inner.jar).
-                if member_ext not in OFFICE_ZIP_EXTS and (first_magic.startswith(ZIP_MAGICS) or is_zip_like_file(target)):
+                if member_ext not in OFFICE_ZIP_EXTS and (
+                    first_magic.startswith(ZIP_MAGICS) or is_zip_like_file(target, deadline=deadline)
+                ):
                     target.unlink(missing_ok=True)
                     staged_exact.pop(rel_posix, None)
                     staged_lower.pop(collision_key(rel_posix), None)

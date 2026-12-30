@@ -39,6 +39,7 @@ def validate_pattern(pat: str, label: str = "pattern") -> None:
 
     depth = 0
     in_bracket = False
+    bracket_len = 0
     escaped = False
     # Tracks character count of the current comma-delimited branch at each brace depth.
     brace_seg_len: List[int] = []
@@ -46,6 +47,8 @@ def validate_pattern(pat: str, label: str = "pattern") -> None:
     for ch in pat:
         if escaped:
             escaped = False
+            if in_bracket:
+                bracket_len += 1
             if brace_seg_len:
                 brace_seg_len[-1] += 1
             continue
@@ -56,12 +59,20 @@ def validate_pattern(pat: str, label: str = "pattern") -> None:
             continue
         if in_bracket:
             if ch == "]":
+                if bracket_len == 0:
+                    raise FilterRuleError(
+                        f"{label} contains empty character class '[]'",
+                        exit_code=5,
+                    )
                 in_bracket = False
+            else:
+                bracket_len += 1
             if brace_seg_len:
                 brace_seg_len[-1] += 1
             continue
         if ch == "[":
             in_bracket = True
+            bracket_len = 0
             if brace_seg_len:
                 brace_seg_len[-1] += 1
         elif ch == "{":
@@ -98,6 +109,8 @@ def validate_pattern(pat: str, label: str = "pattern") -> None:
             if brace_seg_len:
                 brace_seg_len[-1] += 1
 
+    if escaped:
+        raise FilterRuleError(f"{label} contains dangling trailing backslash '\\'", exit_code=5)
     if depth != 0:
         raise FilterRuleError(f"{label} contains unclosed opening brace '{{'", exit_code=5)
     if in_bracket:
@@ -154,6 +167,8 @@ def parse_raw_patterns(raw: str, label: str = "pattern") -> List[str]:
                 buf = []
             else:
                 buf.append(ch)
+        if escaped:
+            raise FilterRuleError(f"{label} contains dangling trailing backslash '\\'", exit_code=5)
         if depth != 0:
             raise FilterRuleError(f"{label} contains unclosed opening brace '{{'", exit_code=5)
         if in_bracket:
@@ -230,7 +245,7 @@ def main(argv: List[str] | None = None) -> int:
                 sys.stderr.write("Usage: filter_rules.py validate <label> <env_name>\n")
                 return 2
             label, env_name = args[1], args[2]
-            items = parse_raw_patterns(os.environ.get(env_name, ""), label)
+            items = load_patterns(os.environ.get(env_name, ""), label)
             if items:
                 print(json.dumps(items, separators=(",", ":")))
             return 0

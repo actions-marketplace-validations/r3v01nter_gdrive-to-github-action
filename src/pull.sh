@@ -275,6 +275,19 @@ report_rclone_failure() {
   if [ -f "${RCLONE_ERR}" ]; then
     raw_err="$(cat "${RCLONE_ERR}")"
   fi
+  if [ "${op}" = "rclone copy" ] && [ -d "${RAW_DIR}" ]; then
+    find "${RAW_DIR}" -mindepth 1 -delete 2>/dev/null || true
+  fi
+  if printf '%s' "${raw_err}" | grep -Eqi 'max[- ]transfer limit reached'; then
+    emit_error_code "SIZE_CEILING_EXCEEDED"
+    echo "::error::${op} aborted: transferred bytes exceeded MAX_RAW_BYTES (${MAX_RAW_BYTES} B). Archive old files or narrow filters."
+    if [ "${DEBUG_LISTING:-false}" = "true" ] && [ -n "${raw_err}" ]; then
+      echo "[DEBUG] Sanitized ${op} stderr: $(safe_log_val "${raw_err}")"
+    elif [ -n "${raw_err}" ]; then
+      echo "[INFO] Detailed rclone stderr is redacted when debug_listing=false."
+    fi
+    exit 1
+  fi
   local hint="Check Google Drive folder sharing, network connectivity, and rclone arguments."
   if printf '%s' "${raw_err}" | grep -Eqi '401|invalid_grant|token expired|unauthenticated|invalid credentials'; then
     hint="Authentication failed (401/expired/invalid_grant). Verify GDRIVE_SA_JSON or refresh GDRIVE_ACCESS_TOKEN."
@@ -396,8 +409,48 @@ fi
 echo "[INFO] Downloading files from gdrive_outbox..."
 DL_START="$(date +%s)"
 : > "${RCLONE_ERR}"
-if ! "${RCLONE_BIN}" copy "gdrive_outbox:" "${RAW_DIR}" "${RCLONE_ARGS[@]}" 2>"${RCLONE_ERR}"; then
+if ! "${RCLONE_BIN}" copy "gdrive_outbox:" "${RAW_DIR}" "${RCLONE_ARGS[@]}" --max-transfer "${MAX_RAW_BYTES}B" 2>"${RCLONE_ERR}"; then
   report_rclone_failure "rclone copy"
+fi
+if ! python3 - "${RAW_DIR}" "${MAX_RAW_FILES}" "${MAX_RAW_BYTES}" "${GITHUB_OUTPUT:-}" << 'PYPOST'
+import os
+import shutil
+import stat
+import sys
+
+raw_dir, max_files_s, max_bytes_s, out_file = sys.argv[1:5]
+max_files = int(max_files_s)
+max_bytes = int(max_bytes_s)
+
+count = 0
+total_bytes = 0
+for dirpath, _dirnames, filenames in os.walk(raw_dir, followlinks=False):
+    for name in filenames:
+        fp = os.path.join(dirpath, name)
+        st = os.lstat(fp)
+        if stat.S_ISREG(st.st_mode):
+            count += 1
+            total_bytes += st.st_size
+
+print(f"[INFO] Post-copy actual count={count}, bytes={total_bytes}")
+if count > max_files or total_bytes > max_bytes:
+    for entry in os.listdir(raw_dir):
+        ep = os.path.join(raw_dir, entry)
+        if os.path.isdir(ep) and not os.path.islink(ep):
+            shutil.rmtree(ep)
+        else:
+            os.unlink(ep)
+    if out_file:
+        with open(out_file, "a", encoding="utf-8") as fh:
+            fh.write("error_code=SIZE_CEILING_EXCEEDED\n")
+    print(
+        f"::error::Downloaded content (count={count}/{max_files}, bytes={total_bytes}/{max_bytes}) "
+        "exceeded ceiling after rclone copy. Staging area cleared (TOCTOU guard)."
+    )
+    sys.exit(1)
+PYPOST
+then
+  exit 1
 fi
 DL_END="$(date +%s)"
 echo "[TIMING] Download phase took $((DL_END - DL_START))s"

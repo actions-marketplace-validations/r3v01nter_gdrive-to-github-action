@@ -238,9 +238,9 @@ else
     git checkout -B "${DELIVERED_BRANCH}"
   fi
   if [ "${DEBUG_LISTING}" = "true" ]; then
-    git commit -m "${COMMIT_MSG}"
+    git commit -m "${COMMIT_MSG}" -m "GDrive-Sync: true"
   else
-    git commit -q -m "${COMMIT_MSG}"
+    git commit -q -m "${COMMIT_MSG}" -m "GDrive-Sync: true"
   fi
   if [ "${PUSH_MODE}" = "direct" ]; then
     push_direct_commit "${BASE_BRANCH}" "${DELIVERED_BRANCH}" "${PUSH_START}"

@@ -1857,4 +1857,103 @@ for bad_dir in ".github." ".github "; do
 done
 echo "[PASS] task21-f05-f08-f20-regressions"
 
+# --- 23. PR branch ownership check before --force-with-lease ---
+CASE_OWN="$(setup_repo pr_owner)"
+OWN_CLONE="${CASE_OWN}/other"
+git clone "${CASE_OWN}/remote.git" "${OWN_CLONE}" >/dev/null 2>&1
+cp -r "${CASE_OWN}/work/inbox/gdrive/." "${CASE_OWN}/stage/"
+printf 'incoming v2\n' > "${CASE_OWN}/stage/new_sync.md"
+
+# 23a. Human reviewer commit on PR branch -> BRANCH_SAFETY_ERROR, remote commit preserved
+git -C "${OWN_CLONE}" checkout -q -b sync/gdrive
+git -C "${OWN_CLONE}" config user.name "human-reviewer"
+git -C "${OWN_CLONE}" config user.email "human@example.com"
+printf 'human note\n' > "${OWN_CLONE}/human_note.md"
+git -C "${OWN_CLONE}" add human_note.md
+git -C "${OWN_CLONE}" commit -q -m "reviewer tweak"
+git -C "${OWN_CLONE}" push -q origin sync/gdrive
+HUMAN_SHA="$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)"
+
+OUT_OWN1="${CASE_OWN}/out_own1.txt"
+: > "${OUT_OWN1}"
+if (
+  cd "${CASE_OWN}/work"
+  env STAGE_DIR="${CASE_OWN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=40 \
+    GITHUB_OUTPUT="${OUT_OWN1}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] PR overwrite of human commit should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_OWN1}" error_code)" = "BRANCH_SAFETY_ERROR" ]
+[ "$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)" = "${HUMAN_SHA}" ]
+git --git-dir="${CASE_OWN}/remote.git" show sync/gdrive:human_note.md | grep -qx 'human note'
+
+# 23b. Bot commit missing GDrive-Sync: true trailer -> BRANCH_SAFETY_ERROR, remote commit preserved
+git -C "${OWN_CLONE}" config user.name "github-actions[bot]"
+git -C "${OWN_CLONE}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+printf 'autofix\n' > "${OWN_CLONE}/autofix.md"
+git -C "${OWN_CLONE}" add autofix.md
+git -C "${OWN_CLONE}" commit -q -m "style: automated lint fix"
+git -C "${OWN_CLONE}" push -q origin sync/gdrive
+BOT_NOTRAILER_SHA="$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)"
+
+OUT_OWN2="${CASE_OWN}/out_own2.txt"
+: > "${OUT_OWN2}"
+if (
+  cd "${CASE_OWN}/work"
+  env STAGE_DIR="${CASE_OWN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=40 \
+    GITHUB_OUTPUT="${OUT_OWN2}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] PR overwrite of bot commit without GDrive-Sync trailer should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_OWN2}" error_code)" = "BRANCH_SAFETY_ERROR" ]
+[ "$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)" = "${BOT_NOTRAILER_SHA}" ]
+
+# 23c. Human commit spoofing GDrive-Sync: true trailer -> BRANCH_SAFETY_ERROR
+git -C "${OWN_CLONE}" config user.name "spoof-human"
+git -C "${OWN_CLONE}" config user.email "spoof@example.com"
+printf 'spoof\n' > "${OWN_CLONE}/spoof.md"
+git -C "${OWN_CLONE}" add spoof.md
+git -C "${OWN_CLONE}" commit -q -m "fake sync" -m "GDrive-Sync: true"
+git -C "${OWN_CLONE}" push -q origin sync/gdrive
+SPOOF_SHA="$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)"
+
+OUT_OWN3="${CASE_OWN}/out_own3.txt"
+: > "${OUT_OWN3}"
+if (
+  cd "${CASE_OWN}/work"
+  env STAGE_DIR="${CASE_OWN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=40 \
+    GITHUB_OUTPUT="${OUT_OWN3}" bash "${DELIVER_SH}"
+) >/dev/null 2>&1; then
+  echo "::error::[FAIL] PR overwrite of human commit spoofing trailer should fail closed"
+  exit 1
+fi
+[ "$(get_out "${OUT_OWN3}" error_code)" = "BRANCH_SAFETY_ERROR" ]
+[ "$(git --git-dir="${CASE_OWN}/remote.git" rev-parse sync/gdrive)" = "${SPOOF_SHA}" ]
+
+# 23d. Valid prior sync commit (github-actions[bot] + GDrive-Sync: true) -> updates cleanly
+git -C "${OWN_CLONE}" config user.name "github-actions[bot]"
+git -C "${OWN_CLONE}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+printf 'old sync\n' > "${OWN_CLONE}/old_sync.md"
+git -C "${OWN_CLONE}" add old_sync.md
+git -C "${OWN_CLONE}" commit -q -m "chore(sync): prior sync" -m "GDrive-Sync: true"
+git -C "${OWN_CLONE}" push -q origin sync/gdrive
+
+OUT_OWN4="${CASE_OWN}/out_own4.txt"
+: > "${OUT_OWN4}"
+(
+  cd "${CASE_OWN}/work"
+  env STAGE_DIR="${CASE_OWN}/stage" IS_ROOT_TARGET=false CLEAN_SUBDIR="inbox/gdrive" \
+    PUSH_MODE=pr STAGED_COUNT=5 STAGED_BYTES=40 \
+    GITHUB_OUTPUT="${OUT_OWN4}" bash "${DELIVER_SH}"
+)
+[ "$(get_out "${OUT_OWN4}" has_changes)" = "true" ]
+git --git-dir="${CASE_OWN}/remote.git" show sync/gdrive:inbox/gdrive/new_sync.md | grep -qx 'incoming v2'
+git --git-dir="${CASE_OWN}/remote.git" show -s --format='%B' sync/gdrive | grep -qx 'GDrive-Sync: true'
+echo "[PASS] pr-branch-ownership-check-blocks-foreign-commits"
+
 echo "All deliver.sh end-to-end tests passed."

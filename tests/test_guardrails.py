@@ -1965,7 +1965,7 @@ class GuardrailsTestSuite(unittest.TestCase):
                     (raw / f"ok_meta{e}").write_bytes(b)
                 self.assertEqual(self._run_case(setup_ok_meta).staged_count, 1)
 
-    def test_task26_zip_metadata_prebudget_and_streaming_z64_ext(self):
+    def test_zip_metadata_prebudget_and_streaming_z64_ext(self):
         from guardrails_lib import archives as ga
 
         def _tlv(hdr_id: int, payload: bytes) -> bytes:
@@ -2084,7 +2084,7 @@ class GuardrailsTestSuite(unittest.TestCase):
             self._run_case(setup_z64_clean, max_single_bytes=512 * 1024, max_unzip_total=8 * 1024 * 1024)
         self.assertEqual(ctx_zcap.exception.error_code, "SIZE_CEILING_EXCEEDED")
 
-    def test_task28_large_zip64_ext_recursive_nested_containers(self):
+    def test_large_zip64_ext_recursive_nested_containers(self):
         def _tlv_hi(hdr_id: int, payload: bytes) -> bytes:
             return struct.pack("<HI", hdr_id, len(payload)) + payload
 
@@ -2208,7 +2208,7 @@ class GuardrailsTestSuite(unittest.TestCase):
             self._run_case(setup_7, max_single_bytes=4 * 1024 * 1024, max_unzip_total=1500 * 1024)
         self.assertEqual(ctx7.exception.error_code, "SIZE_CEILING_EXCEEDED")
 
-        # 8. Task #29: >1 MiB non-TLV padding + gzip(secret) + trailing garbage -> SECRET_DETECTED
+        # 8. >1 MiB non-TLV padding + gzip(secret) + trailing garbage -> SECRET_DETECTED
         self.assertNotIn(FAKE_GH.encode("utf-8"), gz_secret)
         def setup_8(raw: pathlib.Path, target: pathlib.Path):
             (raw / "ext_tail_gz.docx").write_bytes(
@@ -2219,7 +2219,7 @@ class GuardrailsTestSuite(unittest.TestCase):
         self.assertEqual(ctx8.exception.error_code, "SECRET_DETECTED")
         self.assertNotIn(FAKE_GH, str(ctx8.exception))
 
-        # 9. Task #29: >1 MiB <HI padding + <HI(b"hdr:" + gzip(secret) + b":end") + trailing <HI record -> SECRET_DETECTED
+        # 9. >1 MiB <HI padding + <HI(b"hdr:" + gzip(secret) + b":end") + trailing <HI record -> SECRET_DETECTED
         wrapped_gz_hi = (
             pad_hi_big
             + _tlv_hi(0x8888, b"hdr:" + gz_secret + b":end")
@@ -2232,7 +2232,7 @@ class GuardrailsTestSuite(unittest.TestCase):
         self.assertEqual(ctx9.exception.error_code, "SECRET_DETECTED")
         self.assertNotIn(FAKE_GH, str(ctx9.exception))
 
-        # 10. Task #29: >1 MiB non-TLV padding + gzip(zip_secret) + trailing garbage -> SECRET_DETECTED
+        # 10. >1 MiB non-TLV padding + gzip(zip_secret) + trailing garbage -> SECRET_DETECTED
         gz_zip_secret = gzip.compress(zip_secret)
         self.assertNotIn(FAKE_GH.encode("utf-8"), gz_zip_secret)
         def setup_10(raw: pathlib.Path, target: pathlib.Path):
@@ -2244,7 +2244,7 @@ class GuardrailsTestSuite(unittest.TestCase):
         self.assertEqual(ctx10.exception.error_code, "SECRET_DETECTED")
         self.assertNotIn(FAKE_GH, str(ctx10.exception))
 
-        # 11. Task #29: benign >1 MiB binary containing spurious gzip magic b"\x1f\x8b\x08\x00" passes cleanly
+        # 11. Benign >1 MiB binary containing spurious gzip magic b"\x1f\x8b\x08\x00" passes cleanly
         fake_gz_noise = b"R" * (1050 * 1024) + b"\x1f\x8b\x08\x00" + _rnd.Random(29).randbytes(4096)
         def setup_11(raw: pathlib.Path, target: pathlib.Path):
             (raw / "ext_fake_gz_noise.docx").write_bytes(_build_z64_docx(fake_gz_noise))
@@ -2252,6 +2252,205 @@ class GuardrailsTestSuite(unittest.TestCase):
             self._run_case(setup_11, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024).staged_count,
             1,
         )
+
+    def test_embedded_gz_candidate_flood_fails_fast_and_benign_passes(self):
+        import random as _rnd
+        import time as _time
+        from guardrails_lib import archives as ga
+
+        def _build_z64_docx(z64_ext_data: bytes) -> bytes:
+            fn = b"word/document.xml"
+            data = b"<t>safe</t>"
+            crc = zlib.crc32(data) & 0xFFFFFFFF
+            local_buf = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50, 45, 0x800, 0, 0, 0, crc, len(data), len(data), len(fn), 0,
+            ) + fn + data
+            cd_bytes = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50, 45, 45, 0x800, 0, 0, 0, crc, len(data), len(data),
+                len(fn), 0, 0, 0, 0, 0, 0,
+            ) + fn
+            cd_start = len(local_buf)
+            eocd64_off = cd_start + len(cd_bytes)
+            rec_size = 44 + len(z64_ext_data)
+            eocd64 = struct.pack(
+                "<IQHHIIQQQQ",
+                0x06064B50, rec_size, 45, 45, 0, 0, 1, 1, len(cd_bytes), cd_start,
+            ) + z64_ext_data
+            loc64 = struct.pack("<IIQI", 0x07064B50, 0, eocd64_off, 1)
+            eocd = struct.pack(
+                "<IHHHHIIH",
+                0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0,
+            )
+            return local_buf + cd_bytes + eocd64 + loc64 + eocd
+
+        # Bisect interval helper sanity check
+        starts, ends = ga._merge_spans([(20, 30), (5, 15), (10, 22), (40, 50)])
+        self.assertEqual((starts, ends), ([5, 40], [30, 50]))
+        self.assertTrue(ga._pos_in_spans(5, starts, ends))
+        self.assertTrue(ga._pos_in_spans(29, starts, ends))
+        self.assertFalse(ga._pos_in_spans(30, starts, ends))
+        self.assertFalse(ga._pos_in_spans(35, starts, ends))
+        self.assertTrue(ga._pos_in_spans(45, starts, ends))
+
+        # 65 fake gzip headers followed by a real gzip(secret) inside a >1 MiB ZIP64 ext
+        # must fail closed quickly (no silent truncation bypass) with SIZE_CEILING_EXCEEDED.
+        gz_secret = gzip.compress(("tok=" + FAKE_GH).encode("utf-8"))
+        flood_ext = (
+            b"A" * 16
+            + (b"\x1f\x8b\x08\x00" + b"X" * 12) * 80
+            + b"B" * (1050 * 1024)
+            + gz_secret
+        )
+        def setup_flood(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "flood.docx").write_bytes(_build_z64_docx(flood_ext))
+        t0 = _time.monotonic()
+        with self.assertRaises(guardrails.GuardrailError) as ctx_flood:
+            self._run_case(setup_flood, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024)
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(ctx_flood.exception.error_code, "SIZE_CEILING_EXCEEDED")
+        self.assertLess(elapsed, 2.0)
+
+        # Benign 1 MiB file containing 5 spurious gzip magics passes cleanly.
+        rng = _rnd.Random(31)
+        benign_ext = b"P" * 16 + (b"\x1f\x8b\x08\x00" + rng.randbytes(4096)) * 5 + b"Q" * (1030 * 1024)
+        def setup_benign(raw: pathlib.Path, target: pathlib.Path):
+            (raw / "benign5.docx").write_bytes(_build_z64_docx(benign_ext))
+        self.assertEqual(
+            self._run_case(setup_benign, max_single_bytes=4 * 1024 * 1024, max_unzip_total=8 * 1024 * 1024).staged_count,
+            1,
+        )
+
+    def test_validate_stage_dir_safe_blocks_dangerous_paths(self):
+        from guardrails_lib import scanner as gs
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            target_dir = td_path / "repo"
+            raw_dir.mkdir()
+            target_dir.mkdir()
+            (raw_dir / "note.md").write_text("safe\n", encoding="utf-8")
+            sentinel_parent = td_path / "sentinel.txt"
+            sentinel_parent.write_text("KEEP_PARENT", encoding="utf-8")
+            sentinel_target = target_dir / "keep_target.txt"
+            sentinel_target.write_text("KEEP_TARGET", encoding="utf-8")
+
+            # stage_dir == raw_dir parent, raw_dir itself, target_dir, cwd, home, system dir
+            for bad_stage in (td_path, raw_dir, target_dir, pathlib.Path.cwd(), pathlib.Path.home(), pathlib.Path("/etc")):
+                with self.subTest(bad_stage=str(bad_stage)):
+                    with self.assertRaises(guardrails.GuardrailError) as ctx:
+                        gs._validate_stage_dir_safe(bad_stage, raw_dir, target_dir)
+                    self.assertEqual(ctx.exception.error_code, "INVALID_INPUT")
+
+            # Confirm run_guardrails refuses to wipe raw_dir.parent and preserves sentinel files
+            with self.assertRaises(guardrails.GuardrailError) as ctx_run:
+                guardrails.run_guardrails(raw_dir, td_path, target_dir)
+            self.assertEqual(ctx_run.exception.error_code, "INVALID_INPUT")
+            self.assertTrue(sentinel_parent.is_file())
+            self.assertTrue((raw_dir / "note.md").is_file())
+            self.assertTrue(sentinel_target.is_file())
+
+            # Symlink stage_dir refused without touching symlink target
+            real_stage_target = td_path / "real_stage_target"
+            real_stage_target.mkdir()
+            sentinel_sym = real_stage_target / "keep_sym.txt"
+            sentinel_sym.write_text("KEEP_SYM", encoding="utf-8")
+            sym_stage = td_path / "sym_stage"
+            try:
+                os.symlink(real_stage_target, sym_stage)
+            except (OSError, NotImplementedError):
+                return
+            with self.assertRaises(guardrails.GuardrailError) as ctx_sym:
+                guardrails.run_guardrails(raw_dir, sym_stage, target_dir)
+            self.assertEqual(ctx_sym.exception.error_code, "INVALID_INPUT")
+            self.assertTrue(sentinel_sym.is_file())
+
+    def test_deadline_enforced_during_extract_copy_and_cleans_stage(self):
+        import time as _time
+        from guardrails_lib import archives as ga
+        from guardrails_lib import scanner as gs
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            raw_dir = td_path / "raw"
+            stage_dir = td_path / "stage"
+            target_dir = td_path / "repo"
+            raw_dir.mkdir()
+            target_dir.mkdir()
+
+            # 1. Expired deadline inside safe_extract_zip fails with SCAN_TIMEOUT and writes zero files
+            zpath = raw_dir / "sample.zip"
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("big.txt", b"A" * (200 * 1024))
+            stage_dir.mkdir()
+            with self.assertRaises(guardrails.GuardrailError) as ctx_exp:
+                ga.safe_extract_zip(
+                    zpath,
+                    stage_dir,
+                    stage_dir,
+                    {},
+                    {},
+                    {},
+                    max_staged_files=100,
+                    max_single_bytes=1024 * 1024,
+                    max_unzip_total=2 * 1024 * 1024,
+                    skip_nested_zips=False,
+                    allow_agent_config_files=False,
+                    show_names=True,
+                    extracted_total=0,
+                    deadline=_time.monotonic() - 1.0,
+                )
+            self.assertEqual(ctx_exp.exception.error_code, "SCAN_TIMEOUT")
+            self.assertEqual(list(stage_dir.rglob("*")), [])
+
+            # 2. Mid-stream timeout inside safe_extract_zip unlinks partial file
+            calls = {"n": 0}
+            def fail_on_4th(deadline):
+                calls["n"] += 1
+                if calls["n"] >= 4:
+                    raise guardrails.GuardrailError("timeout", error_code="SCAN_TIMEOUT")
+            with mock.patch.object(ga, "check_deadline", side_effect=fail_on_4th):
+                with self.assertRaises(guardrails.GuardrailError) as ctx_mid_z:
+                    ga.safe_extract_zip(
+                        zpath,
+                        stage_dir,
+                        stage_dir,
+                        {},
+                        {},
+                        {},
+                        max_staged_files=100,
+                        max_single_bytes=1024 * 1024,
+                        max_unzip_total=2 * 1024 * 1024,
+                        skip_nested_zips=False,
+                        allow_agent_config_files=False,
+                        show_names=True,
+                        extracted_total=0,
+                        deadline=_time.monotonic() + 60.0,
+                    )
+            self.assertEqual(ctx_mid_z.exception.error_code, "SCAN_TIMEOUT")
+            self.assertEqual(list(stage_dir.rglob("*")), [])
+
+            # 3. Mid-copy timeout inside run_guardrails cleans stage_dir completely
+            zpath.unlink()
+            (raw_dir / "big_loose.bin").write_bytes(b"B" * (200 * 1024))
+            copy_calls = {"n": 0}
+            def fail_copy_midway(deadline):
+                copy_calls["n"] += 1
+                if copy_calls["n"] >= 5:
+                    raise guardrails.GuardrailError("copy timeout", error_code="SCAN_TIMEOUT")
+            with mock.patch.object(gs, "check_deadline", side_effect=fail_copy_midway):
+                with self.assertRaises(guardrails.GuardrailError) as ctx_mid_c:
+                    guardrails.run_guardrails(raw_dir, stage_dir, target_dir, scan_timeout_sec=60.0)
+            self.assertEqual(ctx_mid_c.exception.error_code, "SCAN_TIMEOUT")
+            self.assertFalse(stage_dir.exists())
+
+            # 4. Tiny wall-clock deadline fails closed with SCAN_TIMEOUT and leaves no partial stage
+            with self.assertRaises(guardrails.GuardrailError) as ctx_real:
+                guardrails.run_guardrails(raw_dir, stage_dir, target_dir, scan_timeout_sec=1e-9)
+            self.assertEqual(ctx_real.exception.error_code, "SCAN_TIMEOUT")
+            self.assertFalse(stage_dir.exists())
 
 
 if __name__ == "__main__":

@@ -153,10 +153,26 @@ if [ "${sub}" = "lsf" ]; then
   exit 0
 fi
 if [ "${sub}" = "copy" ]; then
+  if [ -n "${FAKE_COPY_ERR:-}" ]; then
+    printf '%s\n' "${FAKE_COPY_ERR}" >&2
+    exit "${FAKE_COPY_EXIT:-1}"
+  fi
   raw_dir="${3:-}"
   if [ -n "${raw_dir}" ]; then
     mkdir -p "${raw_dir}"
-    printf 'pulled\n' > "${raw_dir}/sample.md"
+    if [ -n "${FAKE_COPY_EXTRA_BYTES:-}" ]; then
+      python3 - "${raw_dir}/oversize.bin" "${FAKE_COPY_EXTRA_BYTES}" << 'PYB'
+import sys
+with open(sys.argv[1], "wb") as fh:
+    fh.write(b"X" * int(sys.argv[2]))
+PYB
+    elif [ -n "${FAKE_COPY_EXTRA_FILES:-}" ]; then
+      for ((idx=1; idx<=FAKE_COPY_EXTRA_FILES; idx++)); do
+        printf 'f%s\n' "${idx}" > "${raw_dir}/f_${idx}.md"
+      done
+    else
+      printf 'pulled\n' > "${raw_dir}/sample.md"
+    fi
   fi
   exit 0
 fi
@@ -526,5 +542,51 @@ if ! printf '%s\n' "${SA_ESC_OUT}" | grep -Fq '::add-mask::pk_a\npk_b'; then
 fi
 assert_creds_cleaned "sa_esc_mask"
 echo "[PASS] pull-task21-raw-dir-700-and-json-escaped-pk-mask"
+
+# 14. TOCTOU defenses: --max-transfer failure + post-copy byte/file ceiling checks
+if OUT_MXFER="$(run_pull "toctou_max_transfer" \
+  MAX_RAW_BYTES_OVERRIDE=100 \
+  FAKE_SIZE_JSON='{"count":1,"bytes":10}' \
+  FAKE_COPY_ERR='NOTICE: max transfer limit reached as set by --max-transfer' \
+  FAKE_COPY_EXIT=8 2>&1)"; then
+  echo "::error::[FAIL] toctou_max_transfer should have failed"
+  exit 1
+fi
+grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/toctou_max_transfer/gh_out.txt"
+grep -q -- '--max-transfer 100B' "${TMP_ROOT}/toctou_max_transfer/rclone.log"
+assert_creds_cleaned "toctou_max_transfer"
+if [ -n "$(find "${TMP_ROOT}/toctou_max_transfer" -maxdepth 1 -name 'gdrive-raw.*' -print -quit)" ]; then
+  echo "::error::[FAIL] toctou_max_transfer left gdrive-raw.* behind"
+  exit 1
+fi
+
+if OUT_TOCTOU_B="$(run_pull "toctou_post_bytes" \
+  MAX_RAW_BYTES_OVERRIDE=100 \
+  FAKE_SIZE_JSON='{"count":1,"bytes":10}' \
+  FAKE_COPY_EXTRA_BYTES=200 2>&1)"; then
+  echo "::error::[FAIL] toctou_post_bytes should have failed"
+  exit 1
+fi
+grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/toctou_post_bytes/gh_out.txt"
+assert_creds_cleaned "toctou_post_bytes"
+if [ -n "$(find "${TMP_ROOT}/toctou_post_bytes" -maxdepth 1 -name 'gdrive-raw.*' -print -quit)" ]; then
+  echo "::error::[FAIL] toctou_post_bytes left gdrive-raw.* behind"
+  exit 1
+fi
+
+if OUT_TOCTOU_F="$(run_pull "toctou_post_files" \
+  MAX_RAW_FILES_OVERRIDE=2 \
+  FAKE_SIZE_JSON='{"count":1,"bytes":10}' \
+  FAKE_COPY_EXTRA_FILES=4 2>&1)"; then
+  echo "::error::[FAIL] toctou_post_files should have failed"
+  exit 1
+fi
+grep -q '^error_code=SIZE_CEILING_EXCEEDED$' "${TMP_ROOT}/toctou_post_files/gh_out.txt"
+assert_creds_cleaned "toctou_post_files"
+if [ -n "$(find "${TMP_ROOT}/toctou_post_files" -maxdepth 1 -name 'gdrive-raw.*' -print -quit)" ]; then
+  echo "::error::[FAIL] toctou_post_files left gdrive-raw.* behind"
+  exit 1
+fi
+echo "[PASS] pull-toctou-max-transfer-and-post-copy-ceilings"
 
 echo "All pull.sh offline tests passed."
